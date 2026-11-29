@@ -13,6 +13,7 @@ export interface ThresholdConfig {
   nodeTempWarnC: number;
   nodeTempCritC: number;
   podRestartsWarn: number;
+  podRestartWindowMin: number;
   podMemLimitWarnPct: number;
   podPendingWarnSec: number;
   argoOutOfSyncWarnMin: number;
@@ -118,6 +119,7 @@ const DEFAULT_THRESHOLDS: ThresholdConfig = {
   nodeTempWarnC: 75,
   nodeTempCritC: 85,
   podRestartsWarn: 3,
+  podRestartWindowMin: 60,
   podMemLimitWarnPct: 85,
   podPendingWarnSec: 120,
   argoOutOfSyncWarnMin: 15,

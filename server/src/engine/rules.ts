@@ -285,15 +285,26 @@ export function evaluateRules(
   }
 
   // 3. Pods & Workloads
+  const restartWindowMs = t.podRestartWindowMin * 60 * 1000;
+  const isRecentRestart = (iso: string | null | undefined): boolean => {
+    if (!iso) return false;
+    const ms = Date.parse(iso);
+    return Number.isFinite(ms) && nowMs - ms <= restartWindowMs;
+  };
+
   for (const pod of state.pods) {
     const ref = `${pod.namespace}/${pod.name}`;
     const failingContainer = pod.containers.find(
       (c) =>
         CRITICAL_POD_REASONS.has(c.reason || "") ||
-        CRITICAL_POD_REASONS.has(c.lastTerminationReason || "")
+        (CRITICAL_POD_REASONS.has(c.lastTerminationReason || "") &&
+          (!c.ready || isRecentRestart(c.lastRestartAt || pod.lastRestartAt)))
     );
+    const activePodReason = CRITICAL_POD_REASONS.has(pod.reason || "")
+      ? pod.reason || ""
+      : "";
     const reason =
-      pod.reason ||
+      activePodReason ||
       failingContainer?.reason ||
       failingContainer?.lastTerminationReason ||
       "";
@@ -336,16 +347,30 @@ export function evaluateRules(
       }
     }
 
-    if (pod.restarts >= t.podRestartsWarn) {
+    const recent1h = pod.recentRestarts1h ?? 0;
+    const hasRecentSpike =
+      recent1h >= t.podRestartsWarn ||
+      (pod.restarts >= t.podRestartsWarn && isRecentRestart(pod.lastRestartAt));
+
+    if (hasRecentSpike) {
+      const detail =
+        recent1h >= t.podRestartsWarn
+          ? `${recent1h} restarts in 1h (${pod.restarts} total) on ${pod.nodeName}`
+          : `Restarted recently (${pod.restarts} lifetime restarts) on ${pod.nodeName}`;
+      const metric =
+        recent1h >= t.podRestartsWarn
+          ? `${recent1h}/1h`
+          : `${pod.restarts} restarts`;
+
       addIssue(
         `pod:restarts:${ref}`,
         "warning",
         "kubernetes",
         `pod/${ref}`,
         `Pod ${pod.name} restart spike`,
-        `Container restart count reached ${pod.restarts} on ${pod.nodeName}`,
+        detail,
         {
-          metric: `${pod.restarts} restarts`,
+          metric,
           deepLink: `${links.headlamp}/c/main/pods/${pod.namespace}/${pod.name}`,
           actionHint: {
             type: "k8s.pod.delete",

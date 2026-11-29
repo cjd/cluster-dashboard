@@ -112,6 +112,7 @@ export interface PodContainerSummary {
   state: string;
   reason?: string;
   lastTerminationReason?: string;
+  lastRestartAt?: string | null;
 }
 
 export interface PodSummary {
@@ -122,6 +123,8 @@ export interface PodSummary {
   readyContainers: number;
   totalContainers: number;
   restarts: number;
+  recentRestarts1h?: number;
+  lastRestartAt?: string | null;
   reason?: string;
   startedAt: string | null;
   cpuMillicores: number;

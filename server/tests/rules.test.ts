@@ -285,4 +285,107 @@ describe("evaluateRules", () => {
     expect(summary.routers[0].error5xxPct).toBe(100);
     expect(summary.routers[1].router).toBe("default-dex");
   });
+
+  it("ignores historical lifetime pod restarts and old OOMKilled terminations", () => {
+    const cfg = loadConfig({});
+    const now = 1_700_000_000_000;
+    const twentyDaysAgo = new Date(now - 20 * 86_400_000).toISOString();
+    const state = makeBaseState();
+    state.pods.push({
+      namespace: "monitoring",
+      name: "promtail-abc",
+      nodeName: "node1",
+      phase: "Running",
+      readyContainers: 1,
+      totalContainers: 1,
+      restarts: 16,
+      recentRestarts1h: 0,
+      lastRestartAt: twentyDaysAgo,
+      startedAt: twentyDaysAgo,
+      cpuMillicores: 20,
+      memMiB: 80,
+      cpuLimitMillicores: null,
+      memLimitMiB: null,
+      cpuLimitPct: null,
+      memLimitPct: null,
+      containers: [
+        {
+          name: "promtail",
+          ready: true,
+          restarts: 16,
+          state: "running",
+          lastTerminationReason: "OOMKilled",
+          lastRestartAt: twentyDaysAgo,
+        },
+      ],
+    });
+
+    const res = evaluateRules(state, cfg, db, hysteresis, now);
+    expect(res.activeIssues.some((i) => i.id.startsWith("pod:restarts:"))).toBe(false);
+    expect(res.activeIssues.some((i) => i.id.startsWith("pod:fail:"))).toBe(false);
+  });
+
+  it("alerts on recent pod restarts, recent OOMKilled, and rolling 1h spikes", () => {
+    const cfg = loadConfig({});
+    const now = 1_700_000_000_000;
+    const fiveMinAgo = new Date(now - 5 * 60_000).toISOString();
+    const state = makeBaseState();
+
+    state.pods.push({
+      namespace: "default",
+      name: "flapping-0",
+      nodeName: "node2",
+      phase: "Running",
+      readyContainers: 1,
+      totalContainers: 1,
+      restarts: 5,
+      recentRestarts1h: 0,
+      lastRestartAt: fiveMinAgo,
+      startedAt: fiveMinAgo,
+      cpuMillicores: 20,
+      memMiB: 80,
+      cpuLimitMillicores: null,
+      memLimitMiB: null,
+      cpuLimitPct: null,
+      memLimitPct: null,
+      containers: [
+        {
+          name: "app",
+          ready: true,
+          restarts: 5,
+          state: "running",
+          lastTerminationReason: "OOMKilled",
+          lastRestartAt: fiveMinAgo,
+        },
+      ],
+    });
+
+    state.pods.push({
+      namespace: "default",
+      name: "rolling-1",
+      nodeName: "node3",
+      phase: "Running",
+      readyContainers: 1,
+      totalContainers: 1,
+      restarts: 3,
+      recentRestarts1h: 3,
+      lastRestartAt: null,
+      startedAt: fiveMinAgo,
+      cpuMillicores: 20,
+      memMiB: 80,
+      cpuLimitMillicores: null,
+      memLimitMiB: null,
+      cpuLimitPct: null,
+      memLimitPct: null,
+      containers: [{ name: "app", ready: true, restarts: 3, state: "running" }],
+    });
+
+    const res = evaluateRules(state, cfg, db, hysteresis, now);
+    expect(res.activeIssues.some((i) => i.id === "pod:fail:default/flapping-0")).toBe(true);
+    expect(res.activeIssues.some((i) => i.id === "pod:restarts:default/flapping-0")).toBe(true);
+    const rollingIssue = res.activeIssues.find(
+      (i) => i.id === "pod:restarts:default/rolling-1"
+    );
+    expect(rollingIssue?.metric).toBe("3/1h");
+  });
 });

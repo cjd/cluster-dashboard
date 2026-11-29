@@ -65,6 +65,12 @@ function getContainerStateInfo(status?: k8s.V1ContainerStatus): {
   return { state: "unknown" };
 }
 
+function toIso(val: Date | string | undefined): string | null {
+  if (!val) return null;
+  const d = val instanceof Date ? val : new Date(val);
+  return Number.isFinite(d.getTime()) ? d.toISOString() : null;
+}
+
 export class KubernetesCollector {
   readonly kc: k8s.KubeConfig;
   readonly coreApi: k8s.CoreV1Api;
@@ -74,6 +80,10 @@ export class KubernetesCollector {
   readonly metricsApi: k8s.Metrics;
   private readonly store: DashboardStore;
   private readonly watchControllers: AbortController[] = [];
+  private readonly restartHistory = new Map<
+    string,
+    Array<{ ts: number; restarts: number }>
+  >();
   private syncTimer: NodeJS.Timeout | null = null;
   private debounceTimer: NodeJS.Timeout | null = null;
   private stopped = false;
@@ -207,10 +217,14 @@ export class KubernetesCollector {
 
       const podCountByNode = new Map<string, number>();
       const volsyncBackups: BackupSummary[] = [];
+      const nowMs = Date.now();
+      const seenPods = new Set<string>();
 
       const pods: PodSummary[] = (podList.items || []).map((pod) => {
         const ns = pod.metadata?.namespace || "default";
         const name = pod.metadata?.name || "unknown";
+        const podKey = `${ns}/${name}`;
+        seenPods.add(podKey);
         const nodeName = pod.spec?.nodeName || "";
         if (nodeName && pod.status?.phase === "Running") {
           podCountByNode.set(nodeName, (podCountByNode.get(nodeName) || 0) + 1);
@@ -219,13 +233,18 @@ export class KubernetesCollector {
         const statuses = pod.status?.containerStatuses || [];
         const containers: PodContainerSummary[] = statuses.map((cs) => {
           const st = getContainerStateInfo(cs);
+          const count = cs.restartCount || 0;
+          const lastRestartAt =
+            toIso(cs.lastState?.terminated?.finishedAt) ||
+            (count > 0 ? toIso(cs.state?.running?.startedAt) : null);
           return {
             name: cs.name,
             ready: Boolean(cs.ready),
-            restarts: cs.restartCount || 0,
+            restarts: count,
             state: st.state,
             reason: st.reason,
             lastTerminationReason: cs.lastState?.terminated?.reason,
+            lastRestartAt,
           };
         });
 
@@ -287,6 +306,19 @@ export class KubernetesCollector {
         const waitingReason =
           containers.find((c) => c.reason)?.reason || pod.status?.reason;
         const restarts = containers.reduce((acc, c) => acc + c.restarts, 0);
+        const lastRestartAt = containers.reduce<string | null>((latest, c) => {
+          if (!c.lastRestartAt) return latest;
+          if (!latest || c.lastRestartAt > latest) return c.lastRestartAt;
+          return latest;
+        }, null);
+
+        const cutoffMs = nowMs - 60 * 60 * 1000;
+        const hist = (this.restartHistory.get(podKey) || []).filter(
+          (entry) => entry.ts >= cutoffMs
+        );
+        hist.push({ ts: nowMs, restarts });
+        this.restartHistory.set(podKey, hist);
+        const recentRestarts1h = Math.max(0, restarts - hist[0].restarts);
 
         return {
           namespace: ns,
@@ -296,6 +328,8 @@ export class KubernetesCollector {
           readyContainers: containers.filter((c) => c.ready).length,
           totalContainers: containers.length || pod.spec?.containers?.length || 0,
           restarts,
+          recentRestarts1h,
+          lastRestartAt,
           reason: waitingReason,
           startedAt: pod.status?.startTime
             ? new Date(pod.status.startTime).toISOString()
@@ -316,6 +350,10 @@ export class KubernetesCollector {
           containers,
         };
       });
+
+      for (const key of this.restartHistory.keys()) {
+        if (!seenPods.has(key)) this.restartHistory.delete(key);
+      }
 
       const nodes: NodeSummary[] = (nodeList.items || []).map((node) => {
         const name = node.metadata?.name || "unknown";
