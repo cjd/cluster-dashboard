@@ -1,7 +1,11 @@
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import { loadConfig } from "../src/config.js";
 import { DashboardDatabase } from "../src/db/database.js";
-import { parseFluxCsv } from "../src/collectors/influx.js";
+import {
+  formatTraefikRouterName,
+  parseFluxCsv,
+  summarizeTraefikRows,
+} from "../src/collectors/influx.js";
 import {
   compileIgnoreMatchers,
   evaluateRules,
@@ -252,5 +256,33 @@ describe("evaluateRules", () => {
     expect(rows[0]._value).toBe("72.5");
     expect(rows[1].host).toBe("node2");
     expect(rows[1]._measurement).toBe("mem");
+  });
+
+  it("cleans Traefik router names and aggregates dot-separated Influx metrics", () => {
+    expect(
+      formatTraefikRouterName("default-cluster-dashboard-993c8a2365c8e6869ecc@kubernetescrd")
+    ).toBe("default-cluster-dashboard");
+    expect(formatTraefikRouterName("api@internal")).toBe("api");
+
+    const reqCsv = `,result,table,_value,code,router
+,,0,290,200,default-dex-3ebc02298e53ef97081d@kubernetescrd
+,,1,10,502,default-jellyfin-4a18194b4b01d014b856@kubernetescrd
+`;
+    const durCsv = `,result,table,_value,router
+,,0,0.015,default-dex-3ebc02298e53ef97081d@kubernetescrd
+,,1,0.042,default-jellyfin-4a18194b4b01d014b856@kubernetescrd
+`;
+    const summary = summarizeTraefikRows(
+      parseFluxCsv(reqCsv),
+      parseFluxCsv(durCsv),
+      300
+    );
+    expect(summary.online).toBe(true);
+    expect(summary.totalRps).toBe(1);
+    expect(summary.error5xxPct).toBeCloseTo(3.33, 2);
+    expect(summary.p95Ms).toBe(42);
+    expect(summary.routers[0].router).toBe("default-jellyfin");
+    expect(summary.routers[0].error5xxPct).toBe(100);
+    expect(summary.routers[1].router).toBe("default-dex");
   });
 });

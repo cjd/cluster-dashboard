@@ -85,6 +85,81 @@ type NodeMetricSlice = Partial<
   >
 >;
 
+export function formatTraefikRouterName(raw: string): string {
+  return (raw || "default")
+    .replace(/@(kubernetescrd|kubernetes|internal|file|docker)$/i, "")
+    .replace(/-[0-9a-f]{20}$/i, "");
+}
+
+export function summarizeTraefikRows(
+  reqRows: FluxRow[],
+  durRows: FluxRow[],
+  windowSeconds = 300
+): NetworkState["traefik"] {
+  if (reqRows.length === 0 && durRows.length === 0) {
+    return {
+      online: false,
+      totalRps: 0,
+      error5xxPct: 0,
+      p95Ms: 0,
+      routers: [],
+    };
+  }
+
+  const routerStats = new Map<
+    string,
+    { total: number; err5xx: number; p95Ms: number }
+  >();
+  let totalCount = 0;
+  let total5xx = 0;
+  let maxP95 = 0;
+
+  for (const r of reqRows) {
+    const router = formatTraefikRouterName(r.router || "default");
+    const val = Number(r._value);
+    if (!Number.isFinite(val)) continue;
+    const cur = routerStats.get(router) || { total: 0, err5xx: 0, p95Ms: 0 };
+    cur.total += val;
+    totalCount += val;
+    if (r.code && r.code.startsWith("5")) {
+      cur.err5xx += val;
+      total5xx += val;
+    }
+    routerStats.set(router, cur);
+  }
+
+  for (const r of durRows) {
+    const router = formatTraefikRouterName(r.router || "default");
+    const val = Number(r._value);
+    if (!Number.isFinite(val)) continue;
+    const cur = routerStats.get(router) || { total: 0, err5xx: 0, p95Ms: 0 };
+    const ms = val < 60 ? val * 1000 : val;
+    cur.p95Ms = Math.max(cur.p95Ms, ms);
+    maxP95 = Math.max(maxP95, ms);
+    routerStats.set(router, cur);
+  }
+
+  const routers: TraefikRouterStat[] = Array.from(routerStats.entries())
+    .map(([router, st]) => ({
+      router,
+      rps: Number((st.total / windowSeconds).toFixed(2)),
+      error5xxPct:
+        st.total > 0 ? Number(((st.err5xx / st.total) * 100).toFixed(2)) : 0,
+      p95Ms: Math.round(st.p95Ms),
+    }))
+    .sort((a, b) => b.error5xxPct - a.error5xxPct || b.rps - a.rps)
+    .slice(0, 12);
+
+  return {
+    online: true,
+    totalRps: Number((totalCount / windowSeconds).toFixed(2)),
+    error5xxPct:
+      totalCount > 0 ? Number(((total5xx / totalCount) * 100).toFixed(2)) : 0,
+    p95Ms: Math.round(maxP95),
+    routers,
+  };
+}
+
 export class InfluxCollector {
   private readonly store: DashboardStore;
   private readonly getConfig: () => AppConfig;
@@ -333,92 +408,25 @@ from(bucket: "${unifiBucket}")
 
   private async pollTraefik(): Promise<NetworkState["traefik"]> {
     const { traefikBucket } = this.getConfig().influx;
-    const flux = `
+    const reqFlux = `
 from(bucket: "${traefikBucket}")
   |> range(start: -5m)
-  |> filter(fn: (r) => r._measurement =~ /traefik_router_requests_total|traefik_router_request_duration_seconds/)
-  |> last()
-`;
-    const rows = await this.queryFlux(flux);
-    if (rows.length === 0) {
-      return {
-        online: false,
-        totalRps: 0,
-        error5xxPct: 0,
-        p95Ms: 0,
-        routers: [],
-      };
-    }
-
-    const routerStats = new Map<
-      string,
-      { total: number; err5xx: number; p95Ms: number }
-    >();
-    let totalCount = 0;
-    let total5xx = 0;
-    let maxP95 = 0;
-
-    for (const r of rows) {
-      const router = (r.router || "default").replace(/@kubernetescrd$/, "");
-      const val = Number(r._value);
-      if (!Number.isFinite(val)) continue;
-      const cur = routerStats.get(router) || { total: 0, err5xx: 0, p95Ms: 0 };
-
-      if (r._measurement.includes("requests_total")) {
-        cur.total += val;
-        totalCount += val;
-        if (r.code && r.code.startsWith("5")) {
-          cur.err5xx += val;
-          total5xx += val;
-        }
-      } else if (
-        r._measurement.includes("duration_seconds") &&
-        (r.quantile === "0.95" || r._field === "p95")
-      ) {
-        const ms = val < 20 ? val * 1000 : val;
-        cur.p95Ms = Math.max(cur.p95Ms, ms);
-        maxP95 = Math.max(maxP95, ms);
-      }
-      routerStats.set(router, cur);
-    }
-
-    // Approximate RPS via short rate query
-    let totalRps = 0;
-    try {
-      const rpsFlux = `
-from(bucket: "${traefikBucket}")
-  |> range(start: -2m)
-  |> filter(fn: (r) => r._measurement == "traefik_router_requests_total" and r._field == "counter")
-  |> derivative(unit: 1s, nonNegative: true)
-  |> last()
-  |> group()
+  |> filter(fn: (r) => r._measurement == "traefik.router.requests.total" and r._field == "count")
+  |> group(columns: ["router", "code"])
   |> sum()
 `;
-      const rpsRows = await this.queryFlux(rpsFlux);
-      totalRps = Number((Number(rpsRows[0]?._value || 0)).toFixed(2));
-    } catch {
-      totalRps = 0;
-    }
-
-    const routers: TraefikRouterStat[] = Array.from(routerStats.entries())
-      .map(([router, st]) => ({
-        router,
-        rps: Number((st.total / 300).toFixed(2)),
-        error5xxPct:
-          st.total > 0 ? Number(((st.err5xx / st.total) * 100).toFixed(2)) : 0,
-        p95Ms: Math.round(st.p95Ms),
-      }))
-      .sort((a, b) => b.error5xxPct - a.error5xxPct || b.rps - a.rps)
-      .slice(0, 12);
-
-    return {
-      online: true,
-      totalRps,
-      error5xxPct:
-        totalCount > 0 ? Number(((total5xx / totalCount) * 100).toFixed(2)) : 0,
-      p95Ms: Math.round(maxP95),
-      routers,
-    };
+    const durFlux = `
+from(bucket: "${traefikBucket}")
+  |> range(start: -5m)
+  |> filter(fn: (r) => r._measurement == "traefik.router.request.duration" and r._field == "p95")
+  |> group(columns: ["router"])
+  |> mean()
+`;
+    const [reqRows, durRows] = await Promise.all([
+      this.queryFlux(reqFlux),
+      this.queryFlux(durFlux),
+    ]);
+    return summarizeTraefikRows(reqRows, durRows, 300);
   }
 
   async queryHistory(range: "1h" | "6h" | "24h"): Promise<HistoryResponse> {

@@ -70,6 +70,8 @@ export interface AppConfig {
   };
   mqtt: {
     url: string;
+    username: string;
+    password: string;
   };
   mariadb: {
     host: string;
@@ -229,6 +231,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     },
     mqtt: {
       url: env.MQTT_URL || "mqtt://mqtt.default.svc:1883",
+      username: env.MQTT_USER || "",
+      password: env.MQTT_PASSWORD || "",
     },
     mariadb: {
       host: env.MARIADB_HOST || "ha-mariadb.default.svc",

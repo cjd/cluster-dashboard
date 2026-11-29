@@ -23,15 +23,15 @@ ENV NODE_ENV=production \
     PORT=8080 \
     DATA_DIR=/data
 
-COPY --from=builder /app/package.json ./package.json
-COPY --from=builder /app/node_modules ./node_modules
-COPY --from=builder /app/packages/shared/package.json ./packages/shared/package.json
-COPY --from=builder /app/packages/shared/dist ./packages/shared/dist
-COPY --from=builder /app/server/package.json ./server/package.json
-COPY --from=builder /app/server/dist ./server/dist
-COPY --from=builder /app/server/public ./server/public
+COPY --chown=node:node --from=builder /app/package.json ./package.json
+COPY --chown=node:node --from=builder /app/node_modules ./node_modules
+COPY --chown=node:node --from=builder /app/packages/shared/package.json ./packages/shared/package.json
+COPY --chown=node:node --from=builder /app/packages/shared/dist ./packages/shared/dist
+COPY --chown=node:node --from=builder /app/server/package.json ./server/package.json
+COPY --chown=node:node --from=builder /app/server/dist ./server/dist
+COPY --chown=node:node --from=builder /app/server/public ./server/public
 
-RUN mkdir -p /data && chown -R node:node /app /data
+RUN mkdir -p /data && chown node:node /data
 
 USER node
 EXPOSE 8080

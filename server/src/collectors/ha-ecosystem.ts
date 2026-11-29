@@ -42,12 +42,14 @@ export class HaEcosystemCollector {
   }
 
   private startMqtt(): void {
-    const { url } = this.getConfig().mqtt;
+    const { url, username, password } = this.getConfig().mqtt;
     try {
       const client = mqtt.connect(url, {
         reconnectPeriod: 10_000,
         connectTimeout: 4000,
         clientId: `cluster-dashboard-${Math.random().toString(16).slice(2, 8)}`,
+        ...(username ? { username } : {}),
+        ...(password ? { password } : {}),
       });
       this.mqttClient = client;
 
