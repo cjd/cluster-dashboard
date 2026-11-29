@@ -1,0 +1,256 @@
+import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import { loadConfig } from "../src/config.js";
+import { DashboardDatabase } from "../src/db/database.js";
+import { parseFluxCsv } from "../src/collectors/influx.js";
+import {
+  compileIgnoreMatchers,
+  evaluateRules,
+  HysteresisTracker,
+  isEntityIgnored,
+  type RulesInputState,
+} from "../src/engine/rules.js";
+
+function makeBaseState(): RulesInputState {
+  return {
+    collectors: [],
+    nodes: [
+      {
+        name: "node1",
+        roles: ["control-plane"],
+        isRemote: false,
+        ip: "10.0.0.10",
+        ready: true,
+        unschedulable: false,
+        conditions: [{ type: "Ready", status: "True" }],
+        podCount: 20,
+        cpuPct: 25,
+        memPct: 50,
+        memUsedGiB: 16,
+        memTotalGiB: 32,
+        swapPct: 0,
+        diskPct: 40,
+        diskUsedGiB: 100,
+        diskTotalGiB: 250,
+        tempC: 45,
+        load1: 1,
+        load5: 1,
+        netRxMbps: 10,
+        netTxMbps: 10,
+        uptimeSec: 100_000,
+        history: [],
+      },
+    ],
+    pods: [],
+    workloads: [],
+    cronJobs: [],
+    argoApps: [],
+    certs: [],
+    longhornVolumes: [],
+    scrutinyDrives: [],
+    backups: [],
+    homeAssistant: {
+      connected: true,
+      version: "2026.11.3",
+      totalEntities: 100,
+      onlineEntities: 100,
+      unavailableEntities: [],
+      integrations: [],
+      failedIntegrations: [],
+      repairs: [],
+      systemLogs: [],
+      lowBatteries: [],
+      energy: {
+        solarW: 2000,
+        batteryW: 0,
+        batterySocPct: 80,
+        gridW: 0,
+        houseW: 2000,
+        circuits: { lightsW: 100, powerpointsW: 500, acW: 0, ovenW: 0 },
+        updatedAt: new Date().toISOString(),
+      },
+    },
+    haEcosystem: {
+      frigate: {
+        online: true,
+        coralInferenceMs: 12,
+        memPct: 50,
+        memUsedMiB: 7000,
+        memLimitMiB: 15000,
+        cameras: [{ name: "front", fps: 15, detectionFps: 5, processFps: 5, capturePid: 1, offline: false }],
+      },
+      esphome: {
+        online: true,
+        devicesTotal: 10,
+        devicesOnline: 10,
+        devicesOffline: [],
+        updatesAvailable: 0,
+        buildersReady: 3,
+        buildersTotal: 3,
+      },
+      zigbee2mqtt: { online: true, bridgeState: "online", devicesTotal: 10, devicesOffline: [] },
+      mqtt: { online: true, clientsConnected: 10, messagesRatePerSec: 10 },
+      mariadb: { online: true, connections: 5, threadsRunning: 1, backupSidecarHealthy: true, lastBackupAt: null },
+    },
+    network: {
+      unifi: {
+        online: true,
+        apsOnline: 3,
+        apsTotal: 3,
+        switchesOnline: 2,
+        switchesTotal: 2,
+        clientsTotal: 50,
+        wanRxMbps: 50,
+        wanTxMbps: 10,
+        wanLatencyMs: 9,
+      },
+      traefik: { online: true, totalRps: 10, error5xxPct: 0, p95Ms: 30, routers: [] },
+      crowdsec: { online: true, activeBans: 0, topScenarios: [], recentDecisions: [] },
+    },
+    loki: { online: true, totalErrors15m: 0, podErrors: [], systemdErrors: [] },
+  };
+}
+
+describe("evaluateRules", () => {
+  let db: DashboardDatabase;
+  let hysteresis: HysteresisTracker;
+
+  beforeEach(() => {
+    db = new DashboardDatabase(":memory:");
+    hysteresis = new HysteresisTracker();
+  });
+
+  afterEach(() => {
+    db.close();
+  });
+
+  it("reports zero issues when cluster is healthy", () => {
+    const cfg = loadConfig({});
+    const res = evaluateRules(makeBaseState(), cfg, db, hysteresis, 1000);
+    expect(res.activeIssues).toHaveLength(0);
+    expect(res.snoozedIssues).toHaveLength(0);
+  });
+
+  it("immediately raises critical issues across K8s, Storage, and HA", () => {
+    const cfg = loadConfig({});
+    const state = makeBaseState();
+    state.nodes[0].ready = false;
+    state.pods.push({
+      namespace: "default",
+      name: "bad-pod-0",
+      nodeName: "node1",
+      phase: "Running",
+      readyContainers: 0,
+      totalContainers: 1,
+      restarts: 5,
+      reason: "CrashLoopBackOff",
+      startedAt: new Date().toISOString(),
+      cpuMillicores: 10,
+      memMiB: 50,
+      cpuLimitMillicores: null,
+      memLimitMiB: null,
+      cpuLimitPct: null,
+      memLimitPct: null,
+      containers: [{ name: "app", ready: false, restarts: 5, state: "waiting", reason: "CrashLoopBackOff" }],
+    });
+    state.longhornVolumes.push({
+      name: "vol-1",
+      namespace: "longhorn-system",
+      pvcName: "data-pvc",
+      state: "detached",
+      robustness: "faulted",
+      sizeBytes: 1000,
+      actualSizeBytes: 500,
+      replicasHealthy: 0,
+      replicasTotal: 3,
+    });
+    state.scrutinyDrives.push({
+      wwn: "wwn-1",
+      hostId: "node1",
+      deviceName: "/dev/sdb",
+      model: "Disk",
+      serial: "123",
+      protocol: "ATA",
+      capacityBytes: 1000,
+      tempC: 40,
+      status: "failed",
+      smartStatus: "FAILED",
+      powerOnHours: 1000,
+      updatedAt: null,
+    });
+    state.homeAssistant.connected = false;
+
+    const res = evaluateRules(state, cfg, db, hysteresis, 5000);
+    const ids = res.activeIssues.map((i) => i.id);
+    expect(ids).toContain("node:notready:node1");
+    expect(ids).toContain("pod:fail:default/bad-pod-0");
+    expect(ids).toContain("longhorn:faulted:vol-1");
+    expect(ids).toContain("scrutiny:failed:wwn-1");
+    expect(ids).toContain("ha:disconnected");
+    expect(res.activeIssues.filter((i) => i.severity === "critical").length).toBeGreaterThanOrEqual(5);
+  });
+
+  it("enforces hysteresis on sustained metric thresholds and clears on recovery", () => {
+    const cfg = loadConfig({});
+    cfg.thresholds.hysteresisSec = 60;
+    const state = makeBaseState();
+    state.nodes[0].cpuPct = 92; // > 85 warn
+
+    // t=0: first breach, should NOT alert yet
+    let res = evaluateRules(state, cfg, db, hysteresis, 100_000);
+    expect(res.activeIssues.some((i) => i.id === "node:cpu:node1")).toBe(false);
+
+    // t=30s: still below 60s sustain
+    res = evaluateRules(state, cfg, db, hysteresis, 130_000);
+    expect(res.activeIssues.some((i) => i.id === "node:cpu:node1")).toBe(false);
+
+    // t=61s: sustained past 60s -> fires
+    res = evaluateRules(state, cfg, db, hysteresis, 161_000);
+    expect(res.activeIssues.some((i) => i.id === "node:cpu:node1")).toBe(true);
+
+    // recovers -> clears immediately
+    state.nodes[0].cpuPct = 35;
+    res = evaluateRules(state, cfg, db, hysteresis, 170_000);
+    expect(res.activeIssues.some((i) => i.id === "node:cpu:node1")).toBe(false);
+  });
+
+  it("moves snoozed issues out of activeIssues and honors HA ignore patterns", () => {
+    const cfg = loadConfig({});
+    const state = makeBaseState();
+    state.homeAssistant.failedIntegrations.push({
+      entryId: "entry1",
+      domain: "tuya",
+      title: "Tuya",
+      state: "setup_retry",
+    });
+
+    const matchers = compileIgnoreMatchers(["^media_player\\..*$"]);
+    expect(isEntityIgnored("media_player.tv", matchers)).toBe(true);
+    expect(isEntityIgnored("sensor.office_temp", matchers)).toBe(false);
+
+    const future = new Date(Date.now() + 600_000).toISOString();
+    db.upsertSnooze("ha:integration:entry1", future, "admin");
+
+    const res = evaluateRules(state, cfg, db, hysteresis, Date.now());
+    expect(res.activeIssues.some((i) => i.id === "ha:integration:entry1")).toBe(false);
+    expect(res.snoozedIssues.some((i) => i.id === "ha:integration:entry1")).toBe(true);
+  });
+
+  it("parses multi-table InfluxDB annotated CSV output", () => {
+    const csv = `#group,false,false,true,true
+#datatype,string,long,dateTime:RFC3339,double
+#default,_result,,,
+,result,table,_time,_value,host,_measurement,_field
+,,0,2026-11-29T06:00:00Z,72.5,node1,cpu,usage_idle
+
+#group,false,false,true,true
+,result,table,_time,_value,host,_measurement,_field
+,,1,2026-11-29T06:00:00Z,48.2,node2,mem,used_percent
+`;
+    const rows = parseFluxCsv(csv);
+    expect(rows).toHaveLength(2);
+    expect(rows[0].host).toBe("node1");
+    expect(rows[0]._value).toBe("72.5");
+    expect(rows[1].host).toBe("node2");
+    expect(rows[1]._measurement).toBe("mem");
+  });
+});

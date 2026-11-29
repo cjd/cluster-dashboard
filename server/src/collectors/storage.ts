@@ -1,0 +1,82 @@
+import type { ScrutinyDriveSummary } from "@cluster-dashboard/shared";
+import type { AppConfig } from "../config.js";
+import type { DashboardStore } from "../store.js";
+
+export class StorageCollector {
+  private readonly store: DashboardStore;
+  private readonly getConfig: () => AppConfig;
+  private timer: NodeJS.Timeout | null = null;
+
+  constructor(store: DashboardStore, getConfig: () => AppConfig) {
+    this.store = store;
+    this.getConfig = getConfig;
+    this.store.registerCollector("scrutiny", "storage");
+  }
+
+  start(): void {
+    void this.poll();
+    this.timer = setInterval(() => void this.poll(), 60_000);
+    this.timer.unref?.();
+  }
+
+  stop(): void {
+    if (this.timer) clearInterval(this.timer);
+  }
+
+  async poll(): Promise<void> {
+    const start = Date.now();
+    try {
+      const res = await fetch(`${this.getConfig().scrutiny.url}/api/summary`, {
+        signal: AbortSignal.timeout(5000),
+      });
+      if (!res.ok) throw new Error(`Scrutiny HTTP ${res.status}`);
+      const json = (await res.json()) as {
+        data?: { summary?: Record<string, any> };
+      };
+      const summary = json.data?.summary || {};
+      const drives: ScrutinyDriveSummary[] = Object.entries(summary).map(
+        ([wwn, entry]: [string, any]) => {
+          const dev = entry.device || {};
+          const smart = entry.smart || {};
+          const rawStatus = Number(dev.device_status ?? 0);
+          // Scrutiny bitmask: 0 = passed, 1 = failed SMART, 2 = failed Scrutiny, 3 = both
+          const status: ScrutinyDriveSummary["status"] =
+            rawStatus === 0 ? "passed" : rawStatus >= 2 ? "failed" : "warn";
+
+          return {
+            wwn,
+            hostId: dev.host_id || "unknown",
+            deviceName: dev.device_name || wwn.slice(0, 12),
+            model: dev.model_name || "Unknown Drive",
+            serial: dev.serial_number || "",
+            protocol: dev.device_protocol || "ATA",
+            capacityBytes: Number(dev.capacity || 0),
+            tempC: Number.isFinite(Number(smart.temp)) ? Number(smart.temp) : null,
+            status,
+            smartStatus: status.toUpperCase(),
+            powerOnHours: Number.isFinite(Number(smart.power_on_hours))
+              ? Number(smart.power_on_hours)
+              : null,
+            updatedAt: smart.collector_date || dev.updated_at || null,
+          };
+        }
+      );
+
+      drives.sort(
+        (a, b) =>
+          a.hostId.localeCompare(b.hostId) || a.deviceName.localeCompare(b.deviceName)
+      );
+
+      this.store.setStorageState({ scrutinyDrives: drives });
+      this.store.recordCollectorResult("scrutiny", "storage", true, Date.now() - start);
+    } catch (err) {
+      this.store.recordCollectorResult(
+        "scrutiny",
+        "storage",
+        false,
+        Date.now() - start,
+        err instanceof Error ? err.message : String(err)
+      );
+    }
+  }
+}

@@ -1,0 +1,16 @@
+{
+  "name": "cluster-dashboard",
+  "version": "1.0.0",
+  "private": true,
+  "workspaces": [
+    "packages/shared",
+    "server",
+    "web"
+  ],
+  "scripts": {
+    "build": "npm run build -w @cluster-dashboard/shared && npm run build -w @cluster-dashboard/server && npm run build -w @cluster-dashboard/web",
+    "test": "npm run build -w @cluster-dashboard/shared && npm test -w @cluster-dashboard/server",
+    "dev:mock": "MOCK_MODE=true npm run dev -w @cluster-dashboard/server",
+    "dev:web": "npm run dev -w @cluster-dashboard/web"
+  }
+}
