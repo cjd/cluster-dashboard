@@ -148,6 +148,8 @@ export interface PodSummary {
   memMiB: number;
   cpuLimitMillicores: number | null;
   memLimitMiB: number | null;
+  cpuLimitedUsageMillicores?: number | null;
+  memLimitedUsageMiB?: number | null;
   memLimitPct: number | null;
   cpuLimitPct: number | null;
   volsyncStatus?: "healthy" | "restarting" | "error" | "missing";

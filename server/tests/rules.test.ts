@@ -1,5 +1,6 @@
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import { loadConfig } from "../src/config.js";
+import { POD_ERROR_LOGQL } from "../src/collectors/loki.js";
 import { DashboardDatabase } from "../src/db/database.js";
 import {
   formatTraefikRouterName,
@@ -13,6 +14,11 @@ import {
   parseNetAlertXMetrics,
   parseNutUpsVars,
 } from "../src/collectors/probes.js";
+import {
+  classifyVolsyncSidecarStatus,
+  computePodLimitUsage,
+} from "../src/collectors/k8s.js";
+import { isUnavailableHaState } from "../src/collectors/homeassistant.js";
 import {
   compileIgnoreMatchers,
   evaluateRules,
@@ -842,6 +848,7 @@ describe("evaluateRules", () => {
     expect(ids).toContain("eco:frigate:cam-quality:gate");
     expect(ids).toContain("eco:z2m:offline-devices");
     expect(ids).toContain("eco:z2m:low-lqi");
+    expect(res.activeIssues.find((i) => i.id === "eco:z2m:low-lqi")?.severity).toBe("info");
   });
 
   it("groups downstream alerts on a NotReady node and offline HA under root cause (anti-storm)", () => {
@@ -1077,5 +1084,237 @@ describe("evaluateRules", () => {
     expect(ids).toContain("longhorn:full:pvc-filebrowser");
     expect(ids).not.toContain("k8s:event:monitoring/cluster-dashboard-0:Unhealthy");
     expect(ids).toContain("k8s:event:default/flaky-0:Unhealthy");
+  });
+
+  it("only marks a running VolSync sidecar restarting when its last restart was recent", () => {
+    const now = Date.UTC(2026, 10, 30, 5, 45, 0);
+    const base = {
+      name: "backupvolumes",
+      image: "ghcr.io/cjd/k8s-volsync:2026.11.20",
+      imageID: "",
+      ready: true,
+    };
+
+    expect(
+      classifyVolsyncSidecarStatus(
+        {
+          ...base,
+          restartCount: 0,
+          state: { running: { startedAt: new Date(now - 3600_000) } },
+        },
+        now
+      )
+    ).toBe("healthy");
+
+    expect(
+      classifyVolsyncSidecarStatus(
+        {
+          ...base,
+          restartCount: 3,
+          state: { running: { startedAt: new Date(now - 29 * 86_400_000) } },
+          lastState: {
+            terminated: {
+              exitCode: 255,
+              finishedAt: new Date(now - 29 * 86_400_000),
+            },
+          },
+        },
+        now
+      )
+    ).toBe("healthy");
+
+    expect(
+      classifyVolsyncSidecarStatus(
+        {
+          ...base,
+          restartCount: 2,
+          state: { running: { startedAt: new Date(now - 5 * 60_000) } },
+          lastState: {
+            terminated: {
+              exitCode: 1,
+              finishedAt: new Date(now - 5 * 60_000),
+            },
+          },
+        },
+        now
+      )
+    ).toBe("restarting");
+
+    expect(
+      classifyVolsyncSidecarStatus(
+        {
+          ...base,
+          ready: false,
+          restartCount: 4,
+          state: { waiting: { reason: "CrashLoopBackOff" } },
+        },
+        now
+      )
+    ).toBe("error");
+  });
+
+  it("evaluates pod resource limits per limited container without charging unlimited sidecar usage", () => {
+    const res = computePodLimitUsage(
+      [
+        {
+          name: "loki",
+          resources: { limits: { memory: "768Mi" } },
+        },
+        {
+          name: "backupvolumes",
+        },
+      ],
+      new Map([
+        ["loki", { cpuMillicores: 40, memMiB: 500 }],
+        ["backupvolumes", { cpuMillicores: 10, memMiB: 150 }],
+      ])
+    );
+
+    expect(res.memLimitMiB).toBe(768);
+    expect(res.memLimitedUsageMiB).toBe(500);
+    expect(res.memLimitPct).toBe(65.1);
+
+    const multi = computePodLimitUsage(
+      [
+        {
+          name: "sidecar",
+          resources: { limits: { memory: "256Mi", cpu: "500m" } },
+        },
+        {
+          name: "app",
+          resources: { limits: { memory: "512Mi", cpu: "200m" } },
+        },
+      ],
+      new Map([
+        ["sidecar", { cpuMillicores: 50, memMiB: 64 }],
+        ["app", { cpuMillicores: 190, memMiB: 480 }],
+      ])
+    );
+
+    expect(multi.memLimitMiB).toBe(512);
+    expect(multi.memLimitedUsageMiB).toBe(480);
+    expect(multi.memLimitPct).toBe(93.8);
+    expect(multi.cpuLimitMillicores).toBe(200);
+    expect(multi.cpuLimitedUsageMillicores).toBe(190);
+    expect(multi.cpuLimitPct).toBe(95);
+  });
+
+  it("treats only 'unavailable' (not 'unknown') HA entity state as unavailable", () => {
+    expect(isUnavailableHaState("unavailable")).toBe(true);
+    expect(isUnavailableHaState("unknown")).toBe(false);
+    expect(isUnavailableHaState("on")).toBe(false);
+  });
+
+  it("ignores stale HA system_log errors older than haSystemLogMaxAgeMin", () => {
+    const cfg = loadConfig({});
+    const now = Date.UTC(2026, 10, 30, 8, 30, 0);
+    const state = makeBaseState();
+    state.homeAssistant.systemLogs = [
+      {
+        timestamp: new Date(now - 90 * 60_000).toISOString(),
+        level: "ERROR",
+        name: "homeassistant.components.wled",
+        message: "Old transient timeout",
+        count: 1,
+      },
+    ];
+
+    const oldOnly = evaluateRules(state, cfg, db, hysteresis, now);
+    expect(oldOnly.activeIssues.map((i) => i.id)).not.toContain("ha:system-log-errors");
+
+    state.homeAssistant.systemLogs.push({
+      timestamp: new Date(now - 10 * 60_000).toISOString(),
+      level: "ERROR",
+      name: "homeassistant.components.wled",
+      message: "Recent timeout",
+      count: 1,
+    });
+    const withRecent = evaluateRules(state, cfg, db, hysteresis, now);
+    expect(withRecent.activeIssues.map((i) => i.id)).toContain("ha:system-log-errors");
+  });
+
+  it("alerts on Frigate camera quality only when poor, high stalls/reconnects, or sustained skip", () => {
+    const cfg = loadConfig({});
+    cfg.thresholds.hysteresisSec = 0;
+    const state = makeBaseState();
+    state.haEcosystem.frigate = {
+      online: true,
+      coralInferenceMs: 9.5,
+      hasCoralDetector: true,
+      detectorNames: ["coral_pci"],
+      cameras: [
+        {
+          name: "driveway",
+          fps: 5,
+          detectionFps: 1,
+          processFps: 5,
+          skippedFps: 0,
+          stalls1h: 12,
+          reconnects1h: 0,
+          connectionQuality: "excellent",
+          offline: false,
+        },
+        {
+          name: "sideyard",
+          fps: 3,
+          detectionFps: 1,
+          processFps: 3,
+          skippedFps: 0,
+          stalls1h: 35,
+          reconnects1h: 0,
+          connectionQuality: "fair",
+          offline: false,
+        },
+        {
+          name: "garage",
+          fps: 5,
+          detectionFps: 1,
+          processFps: 5,
+          skippedFps: 0,
+          stalls1h: 2,
+          reconnects1h: 0,
+          connectionQuality: "poor",
+          offline: false,
+        },
+      ],
+    };
+
+    const res = evaluateRules(state, cfg, db, hysteresis, 5000);
+    const ids = res.activeIssues.map((i) => i.id);
+    expect(ids).not.toContain("eco:frigate:cam-quality:driveway");
+    expect(ids).toContain("eco:frigate:cam-quality:sideyard");
+    expect(ids).toContain("eco:frigate:cam-quality:garage");
+    const garage = res.activeIssues.find((i) => i.id === "eco:frigate:cam-quality:garage");
+    expect(garage?.metric).toBe("poor");
+    expect(garage?.detail).toContain("quality=poor");
+  });
+
+  it("filters allowlisted offline ESPHome devices via esphomeIgnoreDevices", () => {
+    const cfg = {
+      ...loadConfig({}),
+      esphomeIgnoreDevices: ["holiday-lights", "WorkshopPlug"],
+    };
+    const state = makeBaseState();
+    state.haEcosystem.esphome.devicesTotal = 10;
+    state.haEcosystem.esphome.devicesOnline = 7;
+    state.haEcosystem.esphome.devicesOffline = ["holiday-lights", "workshopplug", "patiolight"];
+
+    const res1 = evaluateRules(state, cfg, db, hysteresis, 1000);
+    const offline1 = res1.activeIssues.find((i) => i.id === "eco:esphome:offline");
+    expect(offline1?.severity).toBe("warning");
+    expect(offline1?.title).toBe("1 ESPHome device(s) offline");
+    expect(offline1?.detail).toBe("patiolight");
+
+    state.haEcosystem.esphome.devicesOnline = 8;
+    state.haEcosystem.esphome.devicesOffline = ["holiday-lights", "workshopplug"];
+    const res2 = evaluateRules(state, cfg, db, hysteresis, 2000);
+    expect(res2.activeIssues.some((i) => i.id === "eco:esphome:offline")).toBe(false);
+  });
+
+  it("excludes Loki query-audit echo callers in POD_ERROR_LOGQL without invalid LogQL syntax", () => {
+    expect(POD_ERROR_LOGQL).toContain('!= "caller=metrics.go"');
+    expect(POD_ERROR_LOGQL).toContain('!= "caller=engine.go"');
+    expect(POD_ERROR_LOGQL).toContain('!= "caller=roundtrip.go"');
+    expect(POD_ERROR_LOGQL).not.toContain("|!=");
   });
 });

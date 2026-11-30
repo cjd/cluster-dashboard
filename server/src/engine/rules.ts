@@ -577,13 +577,14 @@ export function evaluateRules(
       pod.memLimitPct !== null &&
       checkSustained(`pod:memlimit:${ref}`, pod.memLimitPct >= t.podMemLimitWarnPct)
     ) {
+      const memUsed = pod.memLimitedUsageMiB ?? pod.memMiB;
       addIssue(
         `pod:memlimit:${ref}`,
         "warning",
         "kubernetes",
         `pod/${ref}`,
         `${pod.name} near memory limit`,
-        `Using ${pod.memMiB}MiB of ${pod.memLimitMiB}MiB limit (${pod.memLimitPct.toFixed(0)}%)`,
+        `Using ${memUsed}MiB of ${pod.memLimitMiB}MiB limit (${pod.memLimitPct.toFixed(0)}%)`,
         {
           metric: `${pod.memLimitPct.toFixed(0)}%`,
           deepLink: `${links.headlamp}/c/main/pods/${pod.namespace}/${pod.name}`,
@@ -595,13 +596,14 @@ export function evaluateRules(
       pod.cpuLimitPct !== null &&
       checkSustained(`pod:cpulimit:${ref}`, pod.cpuLimitPct >= t.podCpuLimitWarnPct)
     ) {
+      const cpuUsed = pod.cpuLimitedUsageMillicores ?? pod.cpuMillicores;
       addIssue(
         `pod:cpulimit:${ref}`,
         "warning",
         "kubernetes",
         `pod/${ref}`,
         `${pod.name} near CPU limit`,
-        `Using ${pod.cpuMillicores}m of ${pod.cpuLimitMillicores}m limit (${pod.cpuLimitPct.toFixed(0)}%)`,
+        `Using ${cpuUsed}m of ${pod.cpuLimitMillicores}m limit (${pod.cpuLimitPct.toFixed(0)}%)`,
         {
           metric: `${pod.cpuLimitPct.toFixed(0)}% CPU`,
           deepLink: `${links.headlamp}/c/main/pods/${pod.namespace}/${pod.name}`,
@@ -1155,9 +1157,13 @@ export function evaluateRules(
     );
   }
 
-  const haErrors = ha.systemLogs.filter(
-    (l) => l.level === "ERROR" || l.level === "CRITICAL"
-  );
+  const sysLogMaxAgeMs = (t.haSystemLogMaxAgeMin ?? 60) * 60_000;
+  const haErrors = ha.systemLogs.filter((l) => {
+    if (l.level !== "ERROR" && l.level !== "CRITICAL") return false;
+    if (!l.timestamp) return true;
+    const tsMs = Date.parse(l.timestamp);
+    return Number.isFinite(tsMs) && nowMs - tsMs <= sysLogMaxAgeMs;
+  });
   if (haErrors.length > 0) {
     const latest = haErrors[0];
     addIssue(
@@ -1360,19 +1366,27 @@ export function evaluateRules(
           `eco:frigate:cam-skip:${cam.name}`,
           highSkip
         );
-        const unstable = (cam.stalls1h ?? 0) >= 3 || (cam.reconnects1h ?? 0) >= 5;
+        const poorQuality =
+          cam.connectionQuality === "poor" || cam.connectionQuality === "unusable";
+        const unstable =
+          poorQuality ||
+          (cam.stalls1h ?? 0) >= (t.frigateStallsWarn1h ?? 30) ||
+          (cam.reconnects1h ?? 0) >= (t.frigateReconnectsWarn1h ?? 5);
         if (skipSustained || unstable) {
+          const qualityNote = poorQuality ? `, quality=${cam.connectionQuality}` : "";
           addIssue(
             `eco:frigate:cam-quality:${cam.name}`,
             "warning",
             "homeassistant",
             `frigate/${cam.name}`,
             `Camera ${cam.name} stream degraded`,
-            `skipped=${(cam.skippedFps ?? 0).toFixed(1)} fps, stalls=${cam.stalls1h ?? 0}/1h, reconnects=${cam.reconnects1h ?? 0}/1h`,
+            `skipped=${(cam.skippedFps ?? 0).toFixed(1)} fps, stalls=${cam.stalls1h ?? 0}/1h, reconnects=${cam.reconnects1h ?? 0}/1h${qualityNote}`,
             {
               metric: highSkip
                 ? `${(cam.skippedFps ?? 0).toFixed(1)} skip`
-                : `${cam.stalls1h ?? 0}st/${cam.reconnects1h ?? 0}rc`,
+                : poorQuality
+                  ? String(cam.connectionQuality)
+                  : `${cam.stalls1h ?? 0}st/${cam.reconnects1h ?? 0}rc`,
               deepLink: links.frigate,
             }
           );
@@ -1420,10 +1434,9 @@ export function evaluateRules(
     }
     const lowLqi = eco.zigbee2mqtt.lowLqiDevices || [];
     if (lowLqi.length > 0) {
-      const anyVeryLow = lowLqi.some((d) => d.lqi < 15);
       addIssue(
         "eco:z2m:low-lqi",
-        anyVeryLow ? "warning" : "info",
+        "info",
         "homeassistant",
         "zigbee2mqtt",
         `${lowLqi.length} Zigbee device(s) weak LQI`,
@@ -1458,15 +1471,21 @@ export function evaluateRules(
     );
   }
 
-  if (eco.esphome.devicesOffline.length > 0) {
+  const esphomeIgnored = new Set(
+    (config.esphomeIgnoreDevices || []).map((name) => name.toLowerCase())
+  );
+  const esphomeOffline = eco.esphome.devicesOffline.filter(
+    (name) => !esphomeIgnored.has(name.toLowerCase())
+  );
+  if (esphomeOffline.length > 0) {
     addIssue(
       "eco:esphome:offline",
       "warning",
       "homeassistant",
       "esphome",
-      `${eco.esphome.devicesOffline.length} ESPHome device(s) offline`,
-      eco.esphome.devicesOffline.slice(0, 5).join(", "),
-      { metric: `${eco.esphome.devicesOffline.length} offline`, deepLink: links.esphome }
+      `${esphomeOffline.length} ESPHome device(s) offline`,
+      esphomeOffline.slice(0, 5).join(", "),
+      { metric: `${esphomeOffline.length} offline`, deepLink: links.esphome }
     );
   }
   if (eco.esphome.updatesAvailable > 0) {

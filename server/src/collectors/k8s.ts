@@ -49,6 +49,65 @@ export function parseMemoryToMiB(raw: string | undefined): number {
   return Number.isFinite(bytes) ? bytes / (1024 * 1024) : 0;
 }
 
+export interface PodLimitUsageSummary {
+  cpuLimitMillicores: number | null;
+  memLimitMiB: number | null;
+  cpuLimitedUsageMillicores: number | null;
+  memLimitedUsageMiB: number | null;
+  cpuLimitPct: number | null;
+  memLimitPct: number | null;
+}
+
+export function computePodLimitUsage(
+  specContainers: k8s.V1Container[],
+  usageByContainer?: Map<string, { cpuMillicores: number; memMiB: number }>
+): PodLimitUsageSummary {
+  let cpuLimit: number | null = null;
+  let cpuUsed: number | null = null;
+  let cpuPct: number | null = null;
+
+  let memLimit: number | null = null;
+  let memUsed: number | null = null;
+  let memPct: number | null = null;
+
+  for (const c of specContainers) {
+    const cu = usageByContainer?.get(c.name);
+    if (c.resources?.limits?.cpu) {
+      const limit = parseCpuToMillicores(c.resources.limits.cpu);
+      if (limit > 0) {
+        const used = cu?.cpuMillicores ?? 0;
+        const pct = Number(((used / limit) * 100).toFixed(1));
+        if (cpuPct === null || pct > cpuPct) {
+          cpuLimit = Math.round(limit);
+          cpuUsed = Math.round(used);
+          cpuPct = pct;
+        }
+      }
+    }
+    if (c.resources?.limits?.memory) {
+      const limit = parseMemoryToMiB(c.resources.limits.memory);
+      if (limit > 0) {
+        const used = cu?.memMiB ?? 0;
+        const pct = Number(((used / limit) * 100).toFixed(1));
+        if (memPct === null || pct > memPct) {
+          memLimit = Math.round(limit);
+          memUsed = Math.round(used);
+          memPct = pct;
+        }
+      }
+    }
+  }
+
+  return {
+    cpuLimitMillicores: cpuLimit,
+    memLimitMiB: memLimit,
+    cpuLimitedUsageMillicores: cpuUsed,
+    memLimitedUsageMiB: memUsed,
+    cpuLimitPct: cpuPct,
+    memLimitPct: memPct,
+  };
+}
+
 function getContainerStateInfo(status?: k8s.V1ContainerStatus): {
   state: string;
   reason?: string;
@@ -71,6 +130,24 @@ function toIso(val: Date | string | undefined): string | null {
   if (!val) return null;
   const d = val instanceof Date ? val : new Date(val);
   return Number.isFinite(d.getTime()) ? d.toISOString() : null;
+}
+
+export function classifyVolsyncSidecarStatus(
+  volsyncInit: k8s.V1ContainerStatus,
+  nowMs: number,
+  recentWindowMs = 60 * 60 * 1000
+): "healthy" | "restarting" | "error" {
+  if (!volsyncInit.state?.running) return "error";
+  const restarts = volsyncInit.restartCount || 0;
+  if (restarts < 2) return "healthy";
+  const lastRestartIso =
+    toIso(volsyncInit.lastState?.terminated?.finishedAt) ||
+    toIso(volsyncInit.state.running.startedAt);
+  const lastRestartMs = lastRestartIso ? Date.parse(lastRestartIso) : NaN;
+  if (Number.isFinite(lastRestartMs) && nowMs - lastRestartMs <= recentWindowMs) {
+    return "restarting";
+  }
+  return "healthy";
 }
 
 export class KubernetesCollector {
@@ -207,17 +284,31 @@ export class KubernetesCollector {
         });
       }
 
-      const podUsageMap = new Map<string, { cpuMillicores: number; memMiB: number }>();
+      const podUsageMap = new Map<
+        string,
+        {
+          cpuMillicores: number;
+          memMiB: number;
+          byContainer: Map<string, { cpuMillicores: number; memMiB: number }>;
+        }
+      >();
       for (const pm of podMetricsRes?.items || []) {
         let cpu = 0;
         let mem = 0;
+        const byContainer = new Map<string, { cpuMillicores: number; memMiB: number }>();
         for (const c of pm.containers || []) {
-          cpu += parseCpuToMillicores(c.usage?.cpu);
-          mem += parseMemoryToMiB(c.usage?.memory);
+          const cCpu = parseCpuToMillicores(c.usage?.cpu);
+          const cMem = parseMemoryToMiB(c.usage?.memory);
+          cpu += cCpu;
+          mem += cMem;
+          if (c.name) {
+            byContainer.set(c.name, { cpuMillicores: cCpu, memMiB: cMem });
+          }
         }
         podUsageMap.set(`${pm.metadata.namespace}/${pm.metadata.name}`, {
           cpuMillicores: Math.round(cpu),
           memMiB: Math.round(mem),
+          byContainer,
         });
       }
 
@@ -263,25 +354,15 @@ export class KubernetesCollector {
           };
         });
 
-        let cpuLimit = 0;
-        let memLimit = 0;
-        let hasCpuLimit = false;
-        let hasMemLimit = false;
-        for (const c of pod.spec?.containers || []) {
-          if (c.resources?.limits?.cpu) {
-            hasCpuLimit = true;
-            cpuLimit += parseCpuToMillicores(c.resources.limits.cpu);
-          }
-          if (c.resources?.limits?.memory) {
-            hasMemLimit = true;
-            memLimit += parseMemoryToMiB(c.resources.limits.memory);
-          }
-        }
-
         const usage = podUsageMap.get(`${ns}/${name}`) || {
           cpuMillicores: 0,
           memMiB: 0,
+          byContainer: new Map<string, { cpuMillicores: number; memMiB: number }>(),
         };
+        const limitUsage = computePodLimitUsage(
+          [...(pod.spec?.containers || []), ...(pod.spec?.initContainers || [])],
+          usage.byContainer
+        );
 
         // Check Kyverno-injected VolSync sidecar in initContainerStatuses
         let volsyncStatus: PodSummary["volsyncStatus"];
@@ -291,13 +372,7 @@ export class KubernetesCollector {
           (ic) => ic.name === "backupvolumes"
         );
         if (volsyncInit) {
-          if (volsyncInit.state?.running && (volsyncInit.restartCount || 0) < 2) {
-            volsyncStatus = "healthy";
-          } else if (volsyncInit.state?.running) {
-            volsyncStatus = "restarting";
-          } else {
-            volsyncStatus = "error";
-          }
+          volsyncStatus = classifyVolsyncSidecarStatus(volsyncInit, nowMs);
           volsyncBackups.push({
             name: `${ns}/${name}`,
             kind: "volsync-sidecar",
@@ -351,16 +426,12 @@ export class KubernetesCollector {
             : null,
           cpuMillicores: usage.cpuMillicores,
           memMiB: usage.memMiB,
-          cpuLimitMillicores: hasCpuLimit ? Math.round(cpuLimit) : null,
-          memLimitMiB: hasMemLimit ? Math.round(memLimit) : null,
-          cpuLimitPct:
-            hasCpuLimit && cpuLimit > 0
-              ? Number(((usage.cpuMillicores / cpuLimit) * 100).toFixed(1))
-              : null,
-          memLimitPct:
-            hasMemLimit && memLimit > 0
-              ? Number(((usage.memMiB / memLimit) * 100).toFixed(1))
-              : null,
+          cpuLimitMillicores: limitUsage.cpuLimitMillicores,
+          memLimitMiB: limitUsage.memLimitMiB,
+          cpuLimitedUsageMillicores: limitUsage.cpuLimitedUsageMillicores,
+          memLimitedUsageMiB: limitUsage.memLimitedUsageMiB,
+          cpuLimitPct: limitUsage.cpuLimitPct,
+          memLimitPct: limitUsage.memLimitPct,
           volsyncStatus,
           containers,
         };

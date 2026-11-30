@@ -33,6 +33,10 @@ const CORE_ENERGY_SENSORS = [
   "sensor.modbus_grid_total_active_power",
 ];
 
+export function isUnavailableHaState(state: string): boolean {
+  return state === "unavailable";
+}
+
 export class HomeAssistantCollector {
   private readonly store: DashboardStore;
   private readonly getConfig: () => AppConfig;
@@ -362,7 +366,7 @@ export class HomeAssistantCollector {
       totalEntities += 1;
       const domain = st.entity_id.split(".")[0] || "unknown";
       const friendlyName = String(st.attributes?.friendly_name || st.entity_id);
-      if (st.state === "unavailable" || st.state === "unknown") {
+      if (isUnavailableHaState(st.state)) {
         unavailableEntities.push({
           entityId: st.entity_id,
           friendlyName,

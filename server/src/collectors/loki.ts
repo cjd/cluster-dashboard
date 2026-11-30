@@ -4,6 +4,9 @@ import type { DashboardStore } from "../store.js";
 
 const SAFE_LABEL_RE = /^[a-zA-Z0-9._-]+$/;
 
+export const POD_ERROR_LOGQL =
+  '{job="podlogs"} != "caller=metrics.go" != "caller=engine.go" != "caller=roundtrip.go" |~ "(?i)\\\\b(error|fatal|panic|critical)\\\\b"';
+
 function sanitizeLabel(val: string | undefined): string {
   if (!val || !SAFE_LABEL_RE.test(val)) return "";
   return val;
@@ -98,7 +101,7 @@ export class LokiCollector {
     try {
       const [podRes, sysRes, volsyncRes, mariadbRes, ddnsRes] = await Promise.all([
         this.queryRange(
-          '{job="podlogs"} |~ "(?i)\\\\b(error|fatal|panic|critical)\\\\b"',
+          POD_ERROR_LOGQL,
           15,
           1000
         ),

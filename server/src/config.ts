@@ -61,6 +61,8 @@ export interface ThresholdConfig {
   frigateShmWarnPct: number;
   frigateShmCritPct: number;
   frigateSkippedFpsWarn: number;
+  frigateStallsWarn1h?: number;
+  frigateReconnectsWarn1h?: number;
   z2mLowLqiWarn: number;
   haStaleCoreSensorMin: number;
   haBatteryLowPct: number;
@@ -68,6 +70,7 @@ export interface ThresholdConfig {
   haBatterySocCritPct: number;
   haHouseLoadWarnW: number;
   haUnavailableWarnCount: number;
+  haSystemLogMaxAgeMin?: number;
   upsBatteryWarnPct: number;
   upsLoadWarnPct: number;
   hysteresisSec: number;
@@ -172,6 +175,7 @@ export interface AppConfig {
   nodeOverrides: Record<string, NodeThresholdOverrides>;
   cronJobMaxAgeHours: Record<string, number>;
   haIgnorePatterns: string[];
+  esphomeIgnoreDevices: string[];
   deepLinks: DeepLinks;
 }
 
@@ -181,6 +185,7 @@ interface RawYamlConfig {
   nodeOverrides?: Record<string, NodeThresholdOverrides>;
   cronJobMaxAgeHours?: Record<string, number>;
   haIgnorePatterns?: string[];
+  esphomeIgnoreDevices?: string[];
   deepLinks?: Partial<DeepLinks>;
   ntfy?: Partial<NtfyConfig>;
 }
@@ -243,6 +248,8 @@ const DEFAULT_THRESHOLDS: ThresholdConfig = {
   frigateShmWarnPct: 85,
   frigateShmCritPct: 95,
   frigateSkippedFpsWarn: 2.0,
+  frigateStallsWarn1h: 30,
+  frigateReconnectsWarn1h: 5,
   z2mLowLqiWarn: 25,
   haStaleCoreSensorMin: 15,
   haBatteryLowPct: 20,
@@ -250,6 +257,7 @@ const DEFAULT_THRESHOLDS: ThresholdConfig = {
   haBatterySocCritPct: 8,
   haHouseLoadWarnW: 7000,
   haUnavailableWarnCount: 1,
+  haSystemLogMaxAgeMin: 60,
   upsBatteryWarnPct: 50,
   upsLoadWarnPct: 80,
   hysteresisSec: 90,
@@ -429,6 +437,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
       ...(fileCfg.cronJobMaxAgeHours || {}),
     },
     haIgnorePatterns: fileCfg.haIgnorePatterns ?? DEFAULT_HA_IGNORE_PATTERNS,
+    esphomeIgnoreDevices: fileCfg.esphomeIgnoreDevices ?? [],
     deepLinks: {
       ...DEFAULT_DEEP_LINKS,
       ...(fileCfg.deepLinks || {}),
