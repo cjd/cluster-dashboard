@@ -17,6 +17,12 @@ interface Props {
   onTriggerAction: (action: PendingAction) => void;
 }
 
+const NON_ERROR_REASONS = new Set([
+  "Completed",
+  "ContainerCreating",
+  "PodInitializing",
+]);
+
 export function K8sCard({
   snapshot,
   isAdmin,
@@ -28,8 +34,11 @@ export function K8sCard({
   const pendingPods = pods.filter((p) => p.phase === "Pending").length;
   const failingPods = pods.filter(
     (p) =>
-      p.phase === "Failed" ||
-      p.containers.some((c) => Boolean(c.reason))
+      p.phase !== "Succeeded" &&
+      (p.phase === "Failed" ||
+        p.containers.some(
+          (c) => Boolean(c.reason) && !NON_ERROR_REASONS.has(c.reason!)
+        ))
   ).length;
   const unhealthyWorkloads = workloads.filter((w) => !w.healthy);
 
