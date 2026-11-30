@@ -167,12 +167,14 @@ export function summarizeCoreDnsRows(
     }
   }
   numericBuckets.sort((a, b) => a.le - b.le);
+  let runningCount = 0;
+  for (const b of numericBuckets) {
+    runningCount = Math.max(runningCount, b.count);
+    b.count = runningCount;
+  }
 
   let p95Ms = 0;
-  const histTotal = Math.max(
-    infTotal,
-    numericBuckets.length > 0 ? numericBuckets[numericBuckets.length - 1].count : 0
-  );
+  const histTotal = Math.max(infTotal, runningCount);
   if (histTotal > 0 && numericBuckets.length > 0) {
     const target = histTotal * 0.95;
     let prevLe = 0;
@@ -219,6 +221,54 @@ export function summarizeCoreDnsRows(
     forwardBroken15m: Math.round(forwardBroken15m),
     healthFailures15m: Math.round(healthFailures15m),
   };
+}
+
+export function summarizeCoreDnsWindowRows(
+  startResp: FluxRow[],
+  endResp: FluxRow[],
+  startDur: FluxRow[],
+  endDur: FluxRow[],
+  startHealth: FluxRow[],
+  endHealth: FluxRow[],
+  windowSeconds = 300
+): CoreDnsState {
+  if (endResp.length === 0 && endDur.length === 0) {
+    return summarizeCoreDnsRows([], [], [], windowSeconds);
+  }
+
+  const maxByKey = (rows: FluxRow[], keyFn: (r: FluxRow) => string) => {
+    const map = new Map<string, number>();
+    for (const r of rows) {
+      const key = keyFn(r);
+      const val = Number(r._value);
+      if (!key || !Number.isFinite(val) || val < 0) continue;
+      map.set(key, Math.max(map.get(key) ?? 0, val));
+    }
+    return map;
+  };
+
+  const sResp = maxByKey(startResp, (r) => r.rcode || "");
+  const eResp = maxByKey(endResp, (r) => r.rcode || "");
+  const deltaResp: FluxRow[] = Array.from(eResp.entries()).map(([rcode, endVal]) => {
+    const base = sResp.size > 0 ? (sResp.get(rcode) ?? 0) : endVal;
+    return { rcode, _value: String(endVal >= base ? endVal - base : 0) };
+  });
+
+  const sDur = maxByKey(startDur, (r) => (r._field || "").trim());
+  const eDur = maxByKey(endDur, (r) => (r._field || "").trim());
+  const deltaDur: FluxRow[] = Array.from(eDur.entries()).map(([field, endVal]) => {
+    const base = sDur.size > 0 ? (sDur.get(field) ?? 0) : endVal;
+    return { _field: field, _value: String(endVal >= base ? endVal - base : 0) };
+  });
+
+  const sHealth = maxByKey(startHealth, (r) => r._measurement || "");
+  const eHealth = maxByKey(endHealth, (r) => r._measurement || "");
+  const deltaHealth: FluxRow[] = Array.from(eHealth.entries()).map(([meas, endVal]) => {
+    const base = sHealth.size > 0 ? (sHealth.get(meas) ?? 0) : endVal;
+    return { _measurement: meas, _value: String(endVal >= base ? endVal - base : 0) };
+  });
+
+  return summarizeCoreDnsRows(deltaResp, deltaDur, deltaHealth, windowSeconds);
 }
 
 export function formatTraefikRouterName(raw: string): string {
@@ -402,6 +452,7 @@ export class InfluxCollector {
         nodeMetrics,
         wgAgeByIp,
         zfsPools,
+        podVolumes,
         unifiState,
         traefikState,
         coreDnsState,
@@ -409,6 +460,7 @@ export class InfluxCollector {
         this.pollTelegraf(),
         this.pollWireGuardPeers().catch(() => null),
         this.pollZfs().catch(() => null),
+        this.pollPodVolumes().catch(() => null),
         this.pollUnifi().catch(() => null),
         this.pollTraefik().catch(() => null),
         this.pollCoreDns().catch(() => null),
@@ -422,6 +474,9 @@ export class InfluxCollector {
       }
       if (zfsPools && zfsPools.length > 0) {
         this.store.setStorageState({ zfsPools });
+      }
+      if (podVolumes && podVolumes.size > 0) {
+        this.store.mergePvcFsUsage(podVolumes);
       }
 
       const netPartial: Partial<NetworkState> = {};
@@ -668,45 +723,82 @@ from(bucket: "${telegrafBucket}")
     });
   }
 
+  private async pollPodVolumes(): Promise<
+    Map<string, { usedBytes: number; capacityBytes: number }>
+  > {
+    const { telegrafBucket } = this.getConfig().influx;
+    const flux = `
+from(bucket: "${telegrafBucket}")
+  |> range(start: -5m)
+  |> filter(fn: (r) => r._measurement == "kubernetes_pod_volume" and (r._field == "used_bytes" or r._field == "capacity_bytes"))
+  |> last()
+`;
+    const rows = await this.queryFlux(flux);
+    const map = new Map<string, { usedBytes: number; capacityBytes: number }>();
+    for (const r of rows) {
+      const ns = r.namespace;
+      const pod = r.pod_name;
+      const vol = r.volume_name;
+      const val = Number(r._value);
+      if (!ns || !pod || !vol || !Number.isFinite(val) || val < 0) continue;
+      const key = `${ns}/${pod}/${vol}`;
+      const cur = map.get(key) || { usedBytes: 0, capacityBytes: 0 };
+      if (r._field === "used_bytes") cur.usedBytes = val;
+      else if (r._field === "capacity_bytes") cur.capacityBytes = val;
+      map.set(key, cur);
+    }
+    return map;
+  }
+
   private async pollCoreDns(): Promise<CoreDnsState> {
     const { corednsBucket } = this.getConfig().influx;
-    const respFlux = `
+    const buildRespFlux = (range: string) => `
 from(bucket: "${corednsBucket}")
-  |> range(start: -5m)
+  |> ${range}
   |> filter(fn: (r) => r._measurement == "coredns_dns_responses_total" and r._field == "counter")
-  |> difference(nonNegative: true)
-  |> sum()
   |> group(columns: ["rcode"])
-  |> sum()
+  |> max()
 `;
-    const durFlux = `
+    const buildDurFlux = (range: string) => `
 from(bucket: "${corednsBucket}")
-  |> range(start: -5m)
+  |> ${range}
   |> filter(fn: (r) => r._measurement == "coredns_dns_request_duration_seconds")
-  |> difference(nonNegative: true)
-  |> sum()
   |> group(columns: ["_field"])
-  |> sum()
+  |> max()
 `;
-    const healthFlux = `
+    const buildHealthFlux = (range: string) => `
 from(bucket: "${corednsBucket}")
-  |> range(start: -15m)
+  |> ${range}
   |> filter(fn: (r) =>
     r._measurement == "coredns_panics_total" or
     r._measurement == "coredns_forward_healthcheck_broken_total" or
     r._measurement == "coredns_health_request_failures_total"
   )
-  |> difference(nonNegative: true)
-  |> sum()
   |> group(columns: ["_measurement"])
-  |> sum()
+  |> max()
 `;
-    const [respRows, durRows, healthRows] = await Promise.all([
-      this.queryFlux(respFlux),
-      this.queryFlux(durFlux),
-      this.queryFlux(healthFlux).catch(() => [] as FluxRow[]),
-    ]);
-    return summarizeCoreDnsRows(respRows, durRows, healthRows, 300);
+    const [startResp, endResp, startDur, endDur, startHealth, endHealth] =
+      await Promise.all([
+        this.queryFlux(buildRespFlux("range(start: -6m, stop: -5m)")),
+        this.queryFlux(buildRespFlux("range(start: -1m)")),
+        this.queryFlux(buildDurFlux("range(start: -6m, stop: -5m)")),
+        this.queryFlux(buildDurFlux("range(start: -1m)")),
+        this.queryFlux(buildHealthFlux("range(start: -16m, stop: -15m)")).catch(
+          () => [] as FluxRow[]
+        ),
+        this.queryFlux(buildHealthFlux("range(start: -1m)")).catch(
+          () => [] as FluxRow[]
+        ),
+      ]);
+    return summarizeCoreDnsWindowRows(
+      startResp,
+      endResp,
+      startDur,
+      endDur,
+      startHealth,
+      endHealth,
+      300
+    );
   }
 
   private async pollUnifi(): Promise<NetworkState["unifi"]> {

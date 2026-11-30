@@ -222,6 +222,7 @@ export class KubernetesCollector {
       }
 
       const podCountByNode = new Map<string, number>();
+      const pvcMounts = new Map<string, string>();
       const volsyncBackups: BackupSummary[] = [];
       const nowMs = Date.now();
       const seenPods = new Set<string>();
@@ -231,6 +232,14 @@ export class KubernetesCollector {
         const name = pod.metadata?.name || "unknown";
         const podKey = `${ns}/${name}`;
         seenPods.add(podKey);
+        for (const v of pod.spec?.volumes || []) {
+          if (v.name && v.persistentVolumeClaim?.claimName) {
+            pvcMounts.set(
+              `${ns}/${name}/${v.name}`,
+              `${ns}/${v.persistentVolumeClaim.claimName}`
+            );
+          }
+        }
         const nodeName = pod.spec?.nodeName || "";
         if (nodeName && pod.status?.phase === "Running") {
           podCountByNode.set(nodeName, (podCountByNode.get(nodeName) || 0) + 1);
@@ -572,6 +581,7 @@ export class KubernetesCollector {
         argoApps,
         certs,
         pvcs,
+        pvcMounts,
         longhornVolumes: longhornData.volumes,
         longhornNodeDisks: longhornData.nodeDisks,
         volsyncBackups,

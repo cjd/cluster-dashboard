@@ -6,6 +6,7 @@ import {
   parseFluxCsv,
   parseWireGuardHandshakeAgeSec,
   summarizeCoreDnsRows,
+  summarizeCoreDnsWindowRows,
   summarizeTraefikRows,
 } from "../src/collectors/influx.js";
 import {
@@ -915,5 +916,166 @@ describe("evaluateRules", () => {
     const haIssue = res.activeIssues.find((i) => i.id === "ha:disconnected");
     expect(haIssue?.suppressedCount).toBe(1);
     expect(res.activeIssues.some((i) => i.id === "ha:integration:e1")).toBe(false);
+  });
+
+  it("deduplicates oscillating CoreDNS replicas via windowed max", () => {
+    // Replica A has 7.38M, Replica B has 8.33M in start window; B grows to 8.336M in end window
+    const startResp = [
+      { rcode: "NOERROR", _value: "2400000" },
+      { rcode: "NOERROR", _value: "2450000" },
+      { rcode: "NXDOMAIN", _value: "9100000" },
+      { rcode: "NXDOMAIN", _value: "9160000" },
+      { rcode: "SERVFAIL", _value: "6" },
+      { rcode: "SERVFAIL", _value: "15" },
+    ];
+    const endResp = [
+      { rcode: "NOERROR", _value: "2401000" },
+      { rcode: "NOERROR", _value: "2452500" }, // +2500 on max replica
+      { rcode: "NXDOMAIN", _value: "9102000" },
+      { rcode: "NXDOMAIN", _value: "9163500" }, // +3500 on max replica
+      { rcode: "SERVFAIL", _value: "6" },
+      { rcode: "SERVFAIL", _value: "15" }, // +0 on max replica!
+    ];
+    const startDur = [
+      { _field: "0.00025", _value: "7386000" },
+      { _field: "0.00025", _value: "8333000" },
+      { _field: "0.008", _value: "11500000" },
+      { _field: "0.008", _value: "11550000" },
+      { _field: "0.064", _value: "11600000" },
+      { _field: "+Inf", _value: "11600000" },
+    ];
+    const endDur = [
+      { _field: "0.00025", _value: "7387000" },
+      { _field: "0.00025", _value: "8337500" }, // +4500 / 6000 total -> p95 falls in 0.00025..0.008!
+      { _field: "0.008", _value: "11503000" },
+      { _field: "0.008", _value: "11555900" }, // +5900 / 6000 total
+      { _field: "0.064", _value: "11606000" }, // +6000
+      { _field: "+Inf", _value: "11606000" }, // +6000
+    ];
+
+    const summary = summarizeCoreDnsWindowRows(
+      startResp,
+      endResp,
+      startDur,
+      endDur,
+      [],
+      [],
+      300
+    );
+    expect(summary.online).toBe(true);
+    expect(summary.qps).toBe(20);
+    expect(summary.servfailCount5m).toBe(0);
+    expect(summary.p95Ms).toBeGreaterThan(0);
+    expect(summary.p95Ms).toBeLessThan(8);
+  });
+
+  it("prefers kubelet filesystem usage over Longhorn actualSizeBytes and suppresses settled Unhealthy events", () => {
+    const cfg = loadConfig({});
+    const now = 1_700_000_000_000;
+    const state = makeBaseState();
+
+    // influxdb-pvc: 85% actualSize (noise), but only 70% real FS -> should NOT alert
+    state.longhornVolumes.push({
+      name: "pvc-influx",
+      namespace: "longhorn-system",
+      pvcName: "influxdb-pvc",
+      pvcNamespace: "monitoring",
+      state: "attached",
+      robustness: "healthy",
+      sizeBytes: 1000,
+      actualSizeBytes: 860,
+      fsUsedBytes: 700,
+      fsCapacityBytes: 1000,
+      replicasHealthy: 3,
+      replicasTotal: 3,
+      nodeId: "node1",
+    });
+
+    // filebrowser-pvc: 93% real FS -> SHOULD alert
+    state.longhornVolumes.push({
+      name: "pvc-filebrowser",
+      namespace: "longhorn-system",
+      pvcName: "filebrowser-pvc",
+      pvcNamespace: "default",
+      state: "attached",
+      robustness: "healthy",
+      sizeBytes: 1000,
+      actualSizeBytes: 940,
+      fsUsedBytes: 930,
+      fsCapacityBytes: 1000,
+      replicasHealthy: 3,
+      replicasTotal: 3,
+      nodeId: "node1",
+    });
+
+    // Settled pod with old startup Unhealthy probe event vs still-unready pod with Unhealthy event
+    state.pods.push(
+      {
+        namespace: "monitoring",
+        name: "cluster-dashboard-0",
+        nodeName: "node1",
+        phase: "Running",
+        readyContainers: 2,
+        totalContainers: 2,
+        restarts: 0,
+        startedAt: new Date(now - 600_000).toISOString(),
+        cpuMillicores: 20,
+        memMiB: 100,
+        cpuLimitMillicores: null,
+        memLimitMiB: null,
+        cpuLimitPct: null,
+        memLimitPct: null,
+        containers: [],
+      },
+      {
+        namespace: "default",
+        name: "flaky-0",
+        nodeName: "node1",
+        phase: "Running",
+        readyContainers: 0,
+        totalContainers: 1,
+        restarts: 1,
+        startedAt: new Date(now - 600_000).toISOString(),
+        cpuMillicores: 10,
+        memMiB: 50,
+        cpuLimitMillicores: null,
+        memLimitMiB: null,
+        cpuLimitPct: null,
+        memLimitPct: null,
+        containers: [],
+      }
+    );
+
+    state.events = [
+      {
+        id: "ev-settled",
+        namespace: "monitoring",
+        involvedKind: "Pod",
+        involvedName: "cluster-dashboard-0",
+        type: "Warning",
+        reason: "Unhealthy",
+        message: "Readiness probe failed",
+        count: 3,
+        lastSeen: new Date(now - 120_000).toISOString(),
+      },
+      {
+        id: "ev-still-bad",
+        namespace: "default",
+        involvedKind: "Pod",
+        involvedName: "flaky-0",
+        type: "Warning",
+        reason: "Unhealthy",
+        message: "Liveness probe failed",
+        count: 4,
+        lastSeen: new Date(now - 60_000).toISOString(),
+      },
+    ];
+
+    const res = evaluateRules(state, cfg, db, hysteresis, now);
+    const ids = res.activeIssues.map((i) => i.id);
+    expect(ids).not.toContain("longhorn:full:pvc-influx");
+    expect(ids).toContain("longhorn:full:pvc-filebrowser");
+    expect(ids).not.toContain("k8s:event:monitoring/cluster-dashboard-0:Unhealthy");
+    expect(ids).toContain("k8s:event:default/flaky-0:Unhealthy");
   });
 });

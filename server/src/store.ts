@@ -173,6 +173,8 @@ export class DashboardStore extends EventEmitter {
   private argoApps: ArgoAppSummary[] = [];
   private certs: CertSummary[] = [];
   private pvcs: PvcSummary[] = [];
+  private pvcMounts = new Map<string, string>();
+  private pvcFsUsage = new Map<string, { usedBytes: number; capacityBytes: number }>();
   private longhornVolumes: LonghornVolumeSummary[] = [];
   private longhornNodeDisks: LonghornNodeDiskSummary[] = [];
   private longhornCapacityPct: number | null = null;
@@ -251,6 +253,7 @@ export class DashboardStore extends EventEmitter {
     argoApps: ArgoAppSummary[];
     certs: CertSummary[];
     pvcs?: PvcSummary[];
+    pvcMounts?: Map<string, string>;
     longhornVolumes: LonghornVolumeSummary[];
     longhornNodeDisks?: LonghornNodeDiskSummary[];
     volsyncBackups: BackupSummary[];
@@ -292,6 +295,9 @@ export class DashboardStore extends EventEmitter {
     this.k8sEvents = data.events;
     this.argoApps = data.argoApps;
     this.certs = data.certs;
+    if (data.pvcMounts) {
+      this.pvcMounts = data.pvcMounts;
+    }
     if (data.pvcs) {
       this.pvcs = data.pvcs;
     }
@@ -301,6 +307,7 @@ export class DashboardStore extends EventEmitter {
     if (data.longhornNodeDisks) {
       this.longhornNodeDisks = data.longhornNodeDisks;
     }
+    this.applyFsUsageToStorageAndPvcs();
 
     const cronBackups: BackupSummary[] = data.cronJobs
       .filter((cj) => cj.name.includes("backup"))
@@ -411,6 +418,45 @@ export class DashboardStore extends EventEmitter {
     if (changed) this.scheduleRecompute();
   }
 
+  mergePvcFsUsage(
+    byPodVol: Map<string, { usedBytes: number; capacityBytes: number }>
+  ): void {
+    let updated = false;
+    for (const [podVolKey, usage] of byPodVol.entries()) {
+      if (usage.capacityBytes <= 0) continue;
+      const pvcKey = this.pvcMounts.get(podVolKey);
+      if (!pvcKey) continue;
+      this.pvcFsUsage.set(pvcKey, usage);
+      updated = true;
+    }
+    if (updated) {
+      this.applyFsUsageToStorageAndPvcs();
+      this.scheduleRecompute();
+    }
+  }
+
+  private applyFsUsageToStorageAndPvcs(): void {
+    if (this.pvcFsUsage.size === 0) return;
+    this.longhornVolumes = this.longhornVolumes.map((v) => {
+      if (!v.pvcNamespace || !v.pvcName) return v;
+      const usage = this.pvcFsUsage.get(`${v.pvcNamespace}/${v.pvcName}`);
+      if (!usage || usage.capacityBytes <= 0) return v;
+      return {
+        ...v,
+        fsUsedBytes: usage.usedBytes,
+        fsCapacityBytes: usage.capacityBytes,
+      };
+    });
+    this.pvcs = this.pvcs.map((p) => {
+      const usage = this.pvcFsUsage.get(`${p.namespace}/${p.name}`);
+      if (!usage || usage.capacityBytes <= 0) return p;
+      return {
+        ...p,
+        usedPct: Number(((usage.usedBytes / usage.capacityBytes) * 100).toFixed(1)),
+      };
+    });
+  }
+
   setStorageState(data: {
     scrutinyDrives?: ScrutinyDriveSummary[];
     longhornVolumes?: LonghornVolumeSummary[];
@@ -421,7 +467,10 @@ export class DashboardStore extends EventEmitter {
     zfsPools?: ZfsPoolSummary[];
   }): void {
     if (data.scrutinyDrives) this.scrutinyDrives = data.scrutinyDrives;
-    if (data.longhornVolumes) this.longhornVolumes = data.longhornVolumes;
+    if (data.longhornVolumes) {
+      this.longhornVolumes = data.longhornVolumes;
+      this.applyFsUsageToStorageAndPvcs();
+    }
     if (data.longhornNodeDisks) this.longhornNodeDisks = data.longhornNodeDisks;
     if (data.longhornCapacityPct !== undefined) {
       this.longhornCapacityPct = data.longhornCapacityPct;

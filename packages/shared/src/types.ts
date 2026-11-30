@@ -213,6 +213,7 @@ export interface PvcSummary {
   phase: string;
   storageClass?: string;
   capacity?: string;
+  usedPct?: number;
   createdAt: string | null;
 }
 
@@ -225,6 +226,8 @@ export interface LonghornVolumeSummary {
   robustness: string;
   sizeBytes: number;
   actualSizeBytes: number;
+  fsUsedBytes?: number;
+  fsCapacityBytes?: number;
   replicasHealthy: number;
   replicasTotal: number;
   nodeId?: string;

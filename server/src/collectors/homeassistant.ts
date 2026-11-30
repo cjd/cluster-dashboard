@@ -30,7 +30,6 @@ interface HaRawState {
 const CORE_ENERGY_SENSORS = [
   "sensor.my_house_power",
   "sensor.my_grid_active_power",
-  "sensor.my_battery_power",
   "sensor.modbus_grid_total_active_power",
 ];
 

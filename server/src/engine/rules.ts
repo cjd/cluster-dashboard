@@ -735,6 +735,16 @@ export function evaluateRules(
       .filter((i) => i.id.startsWith("pod:fail:"))
       .map((i) => i.id.slice("pod:fail:".length))
   );
+  const healthyPodRefs = new Set(
+    state.pods
+      .filter(
+        (p) =>
+          p.phase === "Running" &&
+          p.totalContainers > 0 &&
+          p.readyContainers >= p.totalContainers
+      )
+      .map((p) => `${p.namespace}/${p.name}`)
+  );
   const seenEventIds = new Set<string>();
   const eventWindowMs = t.k8sEventWindowMin * 60_000;
   for (const ev of state.events || []) {
@@ -745,11 +755,10 @@ export function evaluateRules(
       ? 1
       : t.k8sEventWarnCount;
     if (ev.count < minCount) continue;
-    if (
-      ev.involvedKind === "Pod" &&
-      failingPodRefs.has(`${ev.namespace}/${ev.involvedName}`)
-    ) {
-      continue;
+    if (ev.involvedKind === "Pod") {
+      const podRef = `${ev.namespace}/${ev.involvedName}`;
+      if (failingPodRefs.has(podRef)) continue;
+      if (ev.reason === "Unhealthy" && healthyPodRefs.has(podRef)) continue;
     }
     const id = `k8s:event:${ev.namespace}/${ev.involvedName}:${ev.reason}`;
     if (seenEventIds.has(id)) continue;
@@ -878,8 +887,16 @@ export function evaluateRules(
       );
     }
 
-    if (vol.sizeBytes > 0) {
-      const fullPct = (vol.actualSizeBytes / vol.sizeBytes) * 100;
+    const hasFs = Boolean(
+      vol.fsCapacityBytes &&
+        vol.fsCapacityBytes > 0 &&
+        vol.fsUsedBytes !== undefined
+    );
+    const totalVolBytes = hasFs ? (vol.fsCapacityBytes as number) : vol.sizeBytes;
+    const usedVolBytes = hasFs ? (vol.fsUsedBytes as number) : vol.actualSizeBytes;
+
+    if (totalVolBytes > 0) {
+      const fullPct = (usedVolBytes / totalVolBytes) * 100;
       if (fullPct >= t.longhornVolFullWarnPct) {
         const crit = fullPct >= t.longhornVolFullCritPct;
         addIssue(
@@ -888,7 +905,9 @@ export function evaluateRules(
           "storage",
           `longhorn/${vol.pvcName || vol.name}`,
           `Longhorn volume ${vol.pvcName || vol.name} nearly full`,
-          `Actual footprint at ${fullPct.toFixed(0)}% of provisioned size`,
+          hasFs
+            ? `Filesystem at ${fullPct.toFixed(0)}% used`
+            : `Actual footprint at ${fullPct.toFixed(0)}% of provisioned size`,
           { metric: `${fullPct.toFixed(0)}%`, deepLink: links.longhorn }
         );
       }
