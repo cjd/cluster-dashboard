@@ -126,15 +126,6 @@ export function App() {
     }
   };
 
-  const handleIgnoreHa = async (pattern: string) => {
-    try {
-      const res = await postAction("/api/actions/ha/ignore", { pattern });
-      showToast(true, res.message);
-    } catch (err) {
-      showToast(false, err instanceof Error ? err.message : String(err));
-    }
-  };
-
   const handleInspectIssue = (issue: Issue) => {
     if (issue.id === "ha:unavailable-entities") {
       setDrawerTarget({ kind: "ha" });
@@ -184,7 +175,6 @@ export function App() {
             onQuickAction={handleQuickAction}
             onSnooze={handleSnooze}
             onUnsnooze={handleUnsnooze}
-            onIgnoreHa={handleIgnoreHa}
           />
 
           <NodesStrip

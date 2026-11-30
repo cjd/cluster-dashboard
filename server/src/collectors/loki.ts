@@ -9,6 +9,32 @@ function sanitizeLabel(val: string | undefined): string {
   return val;
 }
 
+function aggregatePodStreams(res: LokiQueryResult): LokiErrorBucket[] {
+  const podMap = new Map<string, LokiErrorBucket>();
+  for (const stream of res.data?.result || []) {
+    const ns = stream.stream?.namespace || "default";
+    const pod = stream.stream?.pod || "unknown";
+    const values = stream.values || [];
+    const key = `${ns}/${pod}`;
+    const existing = podMap.get(key);
+    const sample = values[0]?.[1];
+    if (existing) {
+      existing.count15m += values.length;
+    } else {
+      podMap.set(key, {
+        kind: "pod",
+        namespace: ns,
+        source: pod,
+        count15m: values.length,
+        sampleLine: sample,
+      });
+    }
+  }
+  return Array.from(podMap.values())
+    .sort((a, b) => b.count15m - a.count15m)
+    .slice(0, 20);
+}
+
 interface LokiQueryResult {
   status: string;
   data?: {
@@ -68,8 +94,9 @@ export class LokiCollector {
 
   async poll(): Promise<void> {
     const start = Date.now();
+    const emptyRes: LokiQueryResult = { status: "success", data: { result: [] } };
     try {
-      const [podRes, sysRes] = await Promise.all([
+      const [podRes, sysRes, volsyncRes, mariadbRes, ddnsRes] = await Promise.all([
         this.queryRange(
           '{job="podlogs"} |~ "(?i)\\\\b(error|fatal|panic|critical)\\\\b"',
           15,
@@ -80,28 +107,29 @@ export class LokiCollector {
           15,
           1000
         ),
+        this.queryRange(
+          '{job="podlogs", container="backupvolumes"} |~ "(?i)(error|fail|denied|refused|broken pipe|timed out)"',
+          60,
+          100
+        ).catch(() => emptyRes),
+        this.queryRange(
+          '{job="podlogs", container="ha-mariadb-backup"} |~ "(?i)(error|fail|denied|cannot)"',
+          60,
+          100
+        ).catch(() => emptyRes),
+        this.queryRange(
+          '{job="podlogs", namespace="website"} |~ "(?i)(error|fail|unauthorized|timeout)"',
+          60,
+          100
+        ).catch(() => emptyRes),
       ]);
 
-      const podMap = new Map<string, LokiErrorBucket>();
-      for (const stream of podRes.data?.result || []) {
-        const ns = stream.stream?.namespace || "default";
-        const pod = stream.stream?.pod || "unknown";
-        const values = stream.values || [];
-        const key = `${ns}/${pod}`;
-        const existing = podMap.get(key);
-        const sample = values[0]?.[1];
-        if (existing) {
-          existing.count15m += values.length;
-        } else {
-          podMap.set(key, {
-            kind: "pod",
-            namespace: ns,
-            source: pod,
-            count15m: values.length,
-            sampleLine: sample,
-          });
-        }
-      }
+      const podErrors = aggregatePodStreams(podRes);
+      const backupErrors = [
+        ...aggregatePodStreams(volsyncRes),
+        ...aggregatePodStreams(mariadbRes),
+      ].slice(0, 15);
+      const ddnsErrors = aggregatePodStreams(ddnsRes).slice(0, 10);
 
       const sysMap = new Map<string, LokiErrorBucket>();
       for (const stream of sysRes.data?.result || []) {
@@ -124,9 +152,6 @@ export class LokiCollector {
         }
       }
 
-      const podErrors = Array.from(podMap.values())
-        .sort((a, b) => b.count15m - a.count15m)
-        .slice(0, 20);
       const systemdErrors = Array.from(sysMap.values())
         .sort((a, b) => b.count15m - a.count15m)
         .slice(0, 20);
@@ -140,6 +165,8 @@ export class LokiCollector {
         totalErrors15m,
         podErrors,
         systemdErrors,
+        backupErrors,
+        ddnsErrors,
       };
       this.store.setLokiState(summary);
       this.store.recordCollectorResult("loki", "system", true, Date.now() - start);
@@ -149,6 +176,8 @@ export class LokiCollector {
         totalErrors15m: 0,
         podErrors: [],
         systemdErrors: [],
+        backupErrors: [],
+        ddnsErrors: [],
       });
       this.store.recordCollectorResult(
         "loki",

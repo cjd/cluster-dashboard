@@ -114,6 +114,21 @@ export function NodesStrip({
                         CORDON
                       </span>
                     )}
+                    {(node.iowaitPct ?? 0) >= 20 && (
+                      <span className="rounded bg-amber-500/20 px-1.5 py-0.5 text-amber-300">
+                        IO {node.iowaitPct?.toFixed(0)}%
+                      </span>
+                    )}
+                    {node.uptimeSec !== null && node.uptimeSec > 0 && node.uptimeSec < 900 && (
+                      <span className="rounded bg-amber-500/20 px-1.5 py-0.5 text-amber-300">
+                        REBOOT
+                      </span>
+                    )}
+                    {node.isRemote && (node.wgLastHandshakeAgeSec ?? 0) > 300 && (
+                      <span className="rounded bg-rose-500/20 px-1.5 py-0.5 text-rose-300">
+                        WG STALE
+                      </span>
+                    )}
                   </div>
                 </div>
 

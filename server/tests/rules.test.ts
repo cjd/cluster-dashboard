@@ -4,8 +4,14 @@ import { DashboardDatabase } from "../src/db/database.js";
 import {
   formatTraefikRouterName,
   parseFluxCsv,
+  parseWireGuardHandshakeAgeSec,
+  summarizeCoreDnsRows,
   summarizeTraefikRows,
 } from "../src/collectors/influx.js";
+import {
+  parseNetAlertXMetrics,
+  parseNutUpsVars,
+} from "../src/collectors/probes.js";
 import {
   compileIgnoreMatchers,
   evaluateRules,
@@ -27,6 +33,7 @@ function makeBaseState(): RulesInputState {
         unschedulable: false,
         conditions: [{ type: "Ready", status: "True" }],
         podCount: 20,
+        cpuCores: 4,
         cpuPct: 25,
         memPct: 50,
         memUsedGiB: 16,
@@ -47,17 +54,23 @@ function makeBaseState(): RulesInputState {
     pods: [],
     workloads: [],
     cronJobs: [],
+    events: [],
     argoApps: [],
     certs: [],
+    pvcs: [],
     longhornVolumes: [],
+    longhornNodeDisks: [],
     scrutinyDrives: [],
     backups: [],
+    zfsPools: [],
+    ups: [],
     homeAssistant: {
       connected: true,
       version: "2026.11.3",
       totalEntities: 100,
       onlineEntities: 100,
       unavailableEntities: [],
+      staleSensors: [],
       integrations: [],
       failedIntegrations: [],
       repairs: [],
@@ -77,10 +90,15 @@ function makeBaseState(): RulesInputState {
       frigate: {
         online: true,
         coralInferenceMs: 12,
+        coralTempC: 60,
+        hasCoralDetector: true,
+        detectorNames: ["coral_pci"],
+        recordingsPct: 50,
+        shmPct: 40,
         memPct: 50,
         memUsedMiB: 7000,
         memLimitMiB: 15000,
-        cameras: [{ name: "front", fps: 15, detectionFps: 5, processFps: 5, capturePid: 1, offline: false }],
+        cameras: [{ name: "front", fps: 15, detectionFps: 5, processFps: 5, skippedFps: 0, reconnects1h: 0, stalls1h: 0, capturePid: 1, offline: false }],
       },
       esphome: {
         online: true,
@@ -91,7 +109,7 @@ function makeBaseState(): RulesInputState {
         buildersReady: 3,
         buildersTotal: 3,
       },
-      zigbee2mqtt: { online: true, bridgeState: "online", devicesTotal: 10, devicesOffline: [] },
+      zigbee2mqtt: { online: true, bridgeState: "online", devicesTotal: 10, devicesOffline: [], lowLqiDevices: [] },
       mqtt: { online: true, clientsConnected: 10, messagesRatePerSec: 10 },
       mariadb: { online: true, connections: 5, threadsRunning: 1, backupSidecarHealthy: true, lastBackupAt: null },
     },
@@ -106,11 +124,33 @@ function makeBaseState(): RulesInputState {
         wanRxMbps: 50,
         wanTxMbps: 10,
         wanLatencyMs: 9,
+        aps: [],
+        clientDropPct: 0,
       },
       traefik: { online: true, totalRps: 10, error5xxPct: 0, p95Ms: 30, routers: [] },
-      crowdsec: { online: true, activeBans: 0, topScenarios: [], recentDecisions: [] },
+      crowdsec: { online: true, activeBans: 0, newBans15m: 0, topScenarios: [], recentDecisions: [] },
+      coredns: {
+        online: true,
+        qps: 15,
+        servfailCount5m: 0,
+        servfailPct: 0,
+        nxdomainPct: 5,
+        p95Ms: 4,
+        panics15m: 0,
+        forwardBroken15m: 0,
+        healthFailures15m: 0,
+      },
+      probes: [],
+      netalertx: {
+        online: true,
+        metricsAvailable: false,
+        connectedDevices: 0,
+        offlineDevices: 0,
+        downDevices: 0,
+        newDevices: 0,
+      },
     },
-    loki: { online: true, totalErrors15m: 0, podErrors: [], systemdErrors: [] },
+    loki: { online: true, totalErrors15m: 0, podErrors: [], systemdErrors: [], backupErrors: [], ddnsErrors: [] },
   };
 }
 
@@ -138,10 +178,16 @@ describe("evaluateRules", () => {
     const cfg = loadConfig({});
     const state = makeBaseState();
     state.nodes[0].ready = false;
+    state.nodes.push({
+      ...state.nodes[0],
+      name: "node2",
+      ip: "10.0.0.11",
+      ready: true,
+    });
     state.pods.push({
       namespace: "default",
       name: "bad-pod-0",
-      nodeName: "node1",
+      nodeName: "node2",
       phase: "Running",
       readyContainers: 0,
       totalContainers: 1,
@@ -169,7 +215,7 @@ describe("evaluateRules", () => {
     });
     state.scrutinyDrives.push({
       wwn: "wwn-1",
-      hostId: "node1",
+      hostId: "node2",
       deviceName: "/dev/sdb",
       model: "Disk",
       serial: "123",
@@ -488,5 +534,386 @@ describe("evaluateRules", () => {
       (i) => i.id === "pod:restarts:default/rolling-1"
     );
     expect(rollingIssue?.metric).toBe("3/1h");
+  });
+
+  it("checks control-plane quorum and kube-vip DaemonSet health", () => {
+    const cfg = loadConfig({});
+    const state = makeBaseState();
+    state.nodes.push(
+      { ...state.nodes[0], name: "node2", ip: "10.0.0.11", ready: false },
+      { ...state.nodes[0], name: "node3", ip: "10.0.0.13", ready: true }
+    );
+    state.workloads.push({
+      kind: "DaemonSet",
+      namespace: "kube-system",
+      name: "kube-vip-ds",
+      desired: 3,
+      ready: 2,
+      available: 2,
+      updated: 3,
+      healthy: false,
+    });
+
+    let res = evaluateRules(state, cfg, db, hysteresis, 1000);
+    expect(res.activeIssues.find((i) => i.id === "k8s:control-plane:quorum")?.severity).toBe("warning");
+    expect(res.activeIssues.find((i) => i.id === "k8s:kube-vip:degraded")?.severity).toBe("warning");
+
+    // 2 of 3 masters down -> etcd quorum loss critical
+    state.nodes[2].ready = false;
+    res = evaluateRules(state, cfg, db, hysteresis, 2000);
+    expect(res.activeIssues.find((i) => i.id === "k8s:control-plane:quorum")?.severity).toBe("critical");
+  });
+
+  it("alerts on overdue CronJobs, Pending/Lost PVCs, Longhorn fullness and node disk headroom", () => {
+    const cfg = loadConfig({});
+    const now = 1_700_000_000_000;
+    const state = makeBaseState();
+    state.cronJobs.push({
+      namespace: "default",
+      name: "backup-job",
+      schedule: "30 3 * * *",
+      suspend: false,
+      active: 0,
+      lastScheduleAt: new Date(now - 30 * 3_600_000).toISOString(),
+      lastSuccessfulAt: new Date(now - 30 * 3_600_000).toISOString(),
+      lastRunStatus: "succeeded",
+    });
+    state.pvcs = [
+      {
+        namespace: "default",
+        name: "stuck-pvc",
+        phase: "Pending",
+        createdAt: new Date(now - 600_000).toISOString(),
+      },
+      {
+        namespace: "default",
+        name: "lost-pvc",
+        phase: "Lost",
+        createdAt: new Date(now - 600_000).toISOString(),
+      },
+    ];
+    state.longhornVolumes.push({
+      name: "vol-full",
+      namespace: "longhorn-system",
+      pvcName: "media-pvc",
+      state: "attached",
+      robustness: "healthy",
+      sizeBytes: 1000,
+      actualSizeBytes: 900,
+      replicasHealthy: 3,
+      replicasTotal: 3,
+      nodeId: "node1",
+    });
+    state.longhornNodeDisks = [
+      {
+        node: "node1",
+        diskName: "nvme",
+        diskPath: "/k8s/longhorn",
+        ready: true,
+        schedulable: true,
+        availableBytes: 90,
+        maximumBytes: 1000,
+        scheduledBytes: 800,
+        availablePct: 9.0,
+      },
+    ];
+
+    const res = evaluateRules(state, cfg, db, hysteresis, now);
+    const ids = res.activeIssues.map((i) => i.id);
+    expect(ids).toContain("cronjob:overdue:default/backup-job");
+    expect(ids).toContain("pvc:status:default/stuck-pvc");
+    expect(ids).toContain("pvc:status:default/lost-pvc");
+    expect(ids).toContain("longhorn:full:vol-full");
+    expect(ids).toContain("longhorn:disk:node1:nvme");
+    expect(res.activeIssues.find((i) => i.id === "cronjob:overdue:default/backup-job")?.severity).toBe("critical");
+    expect(res.activeIssues.find((i) => i.id === "longhorn:disk:node1:nvme")?.severity).toBe("critical");
+  });
+
+  it("applies per-node overrides, smart swap, normalized load, reboot & WireGuard staleness", () => {
+    const cfg = loadConfig({});
+    cfg.thresholds.hysteresisSec = 0;
+    cfg.nodeOverrides = {
+      node1: { nodeTempWarnC: 82, nodeTempCritC: 90, nodeLoadPerCoreWarn: 3.5 },
+    };
+    const state = makeBaseState();
+    state.nodes[0].tempC = 80; // tolerated on node1 due to 82 override
+    state.nodes[0].load5 = 12; // 12 / 4 = 3.0 < 3.5 override -> tolerated
+    state.nodes[0].swapPct = 95;
+    state.nodes[0].memPct = 45; // low RAM, < 2GiB swap -> tolerated
+    state.nodes[0].swapUsedGiB = 0.8;
+
+    state.nodes.push({
+      ...state.nodes[0],
+      name: "remote1",
+      isRemote: true,
+      ip: "10.10.0.12",
+      tempC: 80, // > 75 default warn!
+      iowaitPct: 30,
+      load5: 11, // 11 / 4 = 2.75 >= 2.5 warn
+      swapPct: 88,
+      memPct: 78, // triggers swap pressure
+      uptimeSec: 300, // reboot
+      wgLastHandshakeAgeSec: 600, // > 300s stale
+    });
+
+    const res = evaluateRules(state, cfg, db, hysteresis, 5000);
+    const ids = res.activeIssues.map((i) => i.id);
+    expect(ids).not.toContain("node:temp:node1");
+    expect(ids).not.toContain("node:load:node1");
+    expect(ids).not.toContain("node:swap:node1");
+    expect(ids).toContain("node:temp:remote1");
+    expect(ids).toContain("node:iowait:remote1");
+    expect(ids).toContain("node:load:remote1");
+    expect(ids).toContain("node:swap:remote1");
+    expect(ids).toContain("node:reboot:remote1");
+    expect(ids).toContain("node:wg:remote1");
+  });
+
+  it("parses WireGuard handshakes and CoreDNS histogram deltas accurately", () => {
+    const now = 1_796_001_000_000;
+    expect(parseWireGuardHandshakeAgeSec("-6795364578871345152", now)).toBeNull();
+    expect(parseWireGuardHandshakeAgeSec("1796000970000000000", now)).toBe(30);
+
+    const respRows = [
+      { rcode: "NOERROR", _value: "950" },
+      { rcode: "SERVFAIL", _value: "50" },
+    ];
+    const durRows = [
+      { _field: "0.004", _value: "500" },
+      { _field: "0.064", _value: "900" },
+      { _field: "0.256", _value: "1000" },
+      { _field: "+Inf", _value: "1000" },
+    ];
+    const healthRows = [{ _measurement: "coredns_panics_total", _value: "1" }];
+    const core = summarizeCoreDnsRows(respRows, durRows, healthRows, 300);
+    expect(core.online).toBe(true);
+    expect(core.servfailCount5m).toBe(50);
+    expect(core.servfailPct).toBe(5);
+    expect(core.p95Ms).toBeGreaterThan(100);
+    expect(core.panics15m).toBe(1);
+
+    const cfg = loadConfig({});
+    cfg.thresholds.hysteresisSec = 0;
+    const state = makeBaseState();
+    state.network.coredns = core;
+    const res = evaluateRules(state, cfg, db, hysteresis, 5000);
+    expect(res.activeIssues.map((i) => i.id)).toContain("net:coredns:panics");
+    expect(res.activeIssues.map((i) => i.id)).toContain("net:coredns:servfail");
+    expect(res.activeIssues.map((i) => i.id)).toContain("net:coredns:latency");
+  });
+
+  it("alerts on UniFi AP radio issues, Traefik per-router 4xx/5xx, CrowdSec surges, ZFS, NUT UPS, and parses metrics", () => {
+    const nut = parseNutUpsVars(
+      "cyberpower",
+      "CyberPower",
+      `VAR cyberpower ups.status "OB LB"\nVAR cyberpower battery.charge "18"\nVAR cyberpower ups.load "85"\nVAR cyberpower ups.model "Value2200E"\n`
+    );
+    expect(nut.onBattery).toBe(true);
+    expect(nut.lowBattery).toBe(true);
+    expect(nut.chargePct).toBe(18);
+    expect(nut.loadPct).toBe(85);
+
+    const nax = parseNetAlertXMetrics(
+      "netalertx_connected_devices 42\nnetalertx_down_devices 2\nnetalertx_new_devices 1\n"
+    );
+    expect(nax.metricsAvailable).toBe(true);
+    expect(nax.downDevices).toBe(2);
+
+    const cfg = loadConfig({});
+    cfg.thresholds.hysteresisSec = 0;
+    const state = makeBaseState();
+    state.zfsPools = [
+      { host: "node1", pool: "tank", state: "DEGRADED", healthy: false, arcHitPct: 92, arcSizeBytes: 1e9, errors: 2 },
+    ];
+    state.ups = [nut];
+    state.network.unifi.aps = [
+      { name: "GarageAP", clients: 10, uplinkUp: false, maxChannelUtilPct: 82, txRetryPct: 65, worstBand: "2.4" },
+    ];
+    state.network.unifi.clientDropPct = 60;
+    state.network.traefik.routers = [
+      { router: "default-broken", requests: 50, rps: 0.2, error4xxPct: 40, error5xxPct: 5, p95Ms: 50 },
+    ];
+    state.network.crowdsec.newBans15m = 25;
+    state.network.netalertx = {
+      online: true,
+      metricsAvailable: true,
+      connectedDevices: 42,
+      offlineDevices: 3,
+      downDevices: 2,
+      newDevices: 1,
+    };
+
+    const res = evaluateRules(state, cfg, db, hysteresis, 5000);
+    const ids = res.activeIssues.map((i) => i.id);
+    expect(ids).toContain("storage:zfs:node1:tank");
+    expect(ids).toContain("storage:zfs:errors:node1:tank");
+    expect(ids).toContain("system:ups:on-battery:cyberpower");
+    expect(ids).toContain("system:ups:low-battery:cyberpower");
+    expect(ids).toContain("system:ups:high-load:cyberpower");
+    expect(ids).toContain("net:unifi:uplink:GarageAP");
+    expect(ids).toContain("net:unifi:chanutil:GarageAP");
+    expect(ids).toContain("net:unifi:txretry:GarageAP");
+    expect(ids).toContain("net:unifi:client-drop");
+    expect(ids).toContain("net:traefik:router:5xx:default-broken");
+    expect(ids).toContain("net:traefik:router:4xx:default-broken");
+    expect(ids).toContain("net:crowdsec:surge");
+    expect(ids).toContain("net:netalertx:down");
+    expect(ids).toContain("net:netalertx:new");
+  });
+
+  it("ignores stale Scrutiny drives, distinguishes NVMe vs HDD temps, and monitors deep Frigate/Z2M/HA health", () => {
+    const matchers = compileIgnoreMatchers(["integration:mobile_app"]);
+    expect(isEntityIgnored("device_tracker.pixel", matchers, "mobile_app")).toBe(true);
+    expect(isEntityIgnored("sensor.power", matchers, "modbus")).toBe(false);
+
+    const cfg = loadConfig({});
+    cfg.thresholds.hysteresisSec = 0;
+    const state = makeBaseState();
+    state.scrutinyDrives = [
+      {
+        wwn: "old-dead",
+        hostId: "website",
+        deviceName: "/dev/sda",
+        model: "Old Disk",
+        serial: "0",
+        protocol: "ATA",
+        capacityBytes: 100,
+        tempC: 60,
+        status: "failed",
+        smartStatus: "FAILED",
+        powerOnHours: 10,
+        updatedAt: "2025-01-01T00:00:00Z",
+        stale: true,
+      },
+      {
+        wwn: "node3-nvme",
+        hostId: "node3",
+        deviceName: "nvme0",
+        model: "NVMe",
+        serial: "1",
+        protocol: "NVMe",
+        capacityBytes: 100,
+        tempC: 64, // < 70 NVMe threshold -> OK!
+        status: "passed",
+        smartStatus: "PASSED",
+        powerOnHours: 10,
+        updatedAt: new Date().toISOString(),
+      },
+    ];
+    state.homeAssistant.staleSensors = [
+      {
+        entityId: "sensor.my_house_power",
+        friendlyName: "My House Power",
+        state: "1500",
+        lastUpdated: new Date(Date.now() - 25 * 60_000).toISOString(),
+        staleMinutes: 25,
+      },
+    ];
+    state.haEcosystem.frigate = {
+      online: true,
+      coralInferenceMs: 12,
+      coralTempC: 80,
+      hasCoralDetector: false,
+      detectorNames: ["cpu1"],
+      recordingsPct: 95,
+      recordingsFreeGiB: 10,
+      shmPct: 90,
+      shmFreeMiB: 200,
+      memPct: 50,
+      memUsedMiB: 7000,
+      memLimitMiB: 15000,
+      cameras: [
+        { name: "gate", fps: 15, detectionFps: 5, processFps: 5, skippedFps: 4.0, stalls1h: 4, reconnects1h: 1, capturePid: 1, offline: false },
+      ],
+    };
+    state.haEcosystem.zigbee2mqtt.devicesOffline = ["HallwayMotion"];
+    state.haEcosystem.zigbee2mqtt.lowLqiDevices = [{ name: "SideDoor", lqi: 12 }];
+
+    const res = evaluateRules(state, cfg, db, hysteresis, 5000);
+    const ids = res.activeIssues.map((i) => i.id);
+    expect(ids).not.toContain("scrutiny:failed:old-dead");
+    expect(ids).not.toContain("scrutiny:temp:node3-nvme");
+    expect(ids).toContain("ha:stale-sensor:sensor.my_house_power");
+    expect(ids).toContain("eco:frigate:coral-missing");
+    expect(ids).toContain("eco:frigate:coral-temp");
+    expect(ids).toContain("eco:frigate:recordings");
+    expect(ids).toContain("eco:frigate:shm");
+    expect(ids).toContain("eco:frigate:cam-quality:gate");
+    expect(ids).toContain("eco:z2m:offline-devices");
+    expect(ids).toContain("eco:z2m:low-lqi");
+  });
+
+  it("groups downstream alerts on a NotReady node and offline HA under root cause (anti-storm)", () => {
+    const cfg = loadConfig({});
+    cfg.thresholds.hysteresisSec = 0;
+    const state = makeBaseState();
+    state.nodes[0].ready = false;
+    state.nodes[0].cpuPct = 99;
+    state.pods.push({
+      namespace: "default",
+      name: "app-0",
+      nodeName: "node1",
+      phase: "Running",
+      readyContainers: 0,
+      totalContainers: 1,
+      restarts: 5,
+      reason: "CrashLoopBackOff",
+      startedAt: new Date().toISOString(),
+      cpuMillicores: 10,
+      memMiB: 50,
+      cpuLimitMillicores: null,
+      memLimitMiB: null,
+      cpuLimitPct: null,
+      memLimitPct: null,
+      containers: [{ name: "app", ready: false, restarts: 5, state: "waiting", reason: "CrashLoopBackOff" }],
+    });
+    state.longhornVolumes.push({
+      name: "vol-j",
+      namespace: "longhorn-system",
+      pvcName: "pvc-j",
+      state: "detached",
+      robustness: "faulted",
+      sizeBytes: 1000,
+      actualSizeBytes: 500,
+      replicasHealthy: 0,
+      replicasTotal: 3,
+      nodeId: "node1",
+    });
+    state.scrutinyDrives.push({
+      wwn: "wwn-j",
+      hostId: "node1",
+      deviceName: "/dev/sda",
+      model: "Disk",
+      serial: "1",
+      protocol: "ATA",
+      capacityBytes: 1000,
+      tempC: 40,
+      status: "failed",
+      smartStatus: "FAILED",
+      powerOnHours: 10,
+      updatedAt: null,
+    });
+    state.homeAssistant.connected = false;
+    state.homeAssistant.failedIntegrations = [
+      { entryId: "e1", domain: "tuya", title: "Tuya", state: "setup_retry" },
+    ];
+
+    const res = evaluateRules(state, cfg, db, hysteresis, 5000);
+    const nodeIssue = res.activeIssues.find((i) => i.id === "node:notready:node1");
+    expect(nodeIssue).toBeDefined();
+    expect(nodeIssue?.suppressedCount).toBe(4);
+    expect(nodeIssue?.groupedChildren?.map((c) => c.id)).toEqual(
+      expect.arrayContaining([
+        "node:cpu:node1",
+        "pod:fail:default/app-0",
+        "longhorn:faulted:vol-j",
+        "scrutiny:failed:wwn-j",
+      ])
+    );
+    expect(res.activeIssues.some((i) => i.id === "pod:fail:default/app-0")).toBe(false);
+
+    const haIssue = res.activeIssues.find((i) => i.id === "ha:disconnected");
+    expect(haIssue?.suppressedCount).toBe(1);
+    expect(res.activeIssues.some((i) => i.id === "ha:integration:e1")).toBe(false);
   });
 });

@@ -11,14 +11,18 @@ import type {
   K8sEventItem,
   LiveEventItem,
   LokiErrorSummary,
+  LonghornNodeDiskSummary,
   LonghornVolumeSummary,
   NetworkState,
   NodeSparkPoint,
   NodeSummary,
   PodSummary,
+  PvcSummary,
   ScrutinyDriveSummary,
+  UpsSummary,
   WorkloadSummary,
   CronJobSummary,
+  ZfsPoolSummary,
 } from "@cluster-dashboard/shared";
 import type { AppConfig } from "./config.js";
 import type { DashboardDatabase } from "./db/database.js";
@@ -39,6 +43,7 @@ function createEmptyHaState(): HomeAssistantState {
     totalEntities: 0,
     onlineEntities: 0,
     unavailableEntities: [],
+    staleSensors: [],
     integrations: [],
     failedIntegrations: [],
     repairs: [],
@@ -61,6 +66,13 @@ function createEmptyEcosystemState(): HaEcosystemState {
     frigate: {
       online: false,
       coralInferenceMs: null,
+      coralTempC: null,
+      hasCoralDetector: undefined,
+      detectorNames: [],
+      recordingsPct: null,
+      recordingsFreeGiB: null,
+      shmPct: null,
+      shmFreeMiB: null,
       memPct: null,
       memUsedMiB: null,
       memLimitMiB: null,
@@ -80,6 +92,7 @@ function createEmptyEcosystemState(): HaEcosystemState {
       bridgeState: "unknown",
       devicesTotal: 0,
       devicesOffline: [],
+      lowLqiDevices: [],
     },
     mqtt: { online: false, clientsConnected: null, messagesRatePerSec: null },
     mariadb: {
@@ -104,6 +117,8 @@ function createEmptyNetworkState(): NetworkState {
       wanRxMbps: 0,
       wanTxMbps: 0,
       wanLatencyMs: null,
+      aps: [],
+      clientDropPct: null,
     },
     traefik: {
       online: false,
@@ -115,8 +130,29 @@ function createEmptyNetworkState(): NetworkState {
     crowdsec: {
       online: false,
       activeBans: 0,
+      newBans15m: 0,
       topScenarios: [],
       recentDecisions: [],
+    },
+    coredns: {
+      online: false,
+      qps: 0,
+      servfailCount5m: 0,
+      servfailPct: 0,
+      nxdomainPct: 0,
+      p95Ms: 0,
+      panics15m: 0,
+      forwardBroken15m: 0,
+      healthFailures15m: 0,
+    },
+    probes: [],
+    netalertx: {
+      online: false,
+      metricsAvailable: false,
+      connectedDevices: 0,
+      offlineDevices: 0,
+      downDevices: 0,
+      newDevices: 0,
     },
   };
 }
@@ -136,12 +172,16 @@ export class DashboardStore extends EventEmitter {
   private k8sEvents: K8sEventItem[] = [];
   private argoApps: ArgoAppSummary[] = [];
   private certs: CertSummary[] = [];
+  private pvcs: PvcSummary[] = [];
   private longhornVolumes: LonghornVolumeSummary[] = [];
+  private longhornNodeDisks: LonghornNodeDiskSummary[] = [];
   private longhornCapacityPct: number | null = null;
   private longhornUsedBytes = 0;
   private longhornTotalBytes = 0;
   private scrutinyDrives: ScrutinyDriveSummary[] = [];
   private backups: BackupSummary[] = [];
+  private zfsPools: ZfsPoolSummary[] = [];
+  private ups: UpsSummary[] = [];
   private homeAssistant: HomeAssistantState = createEmptyHaState();
   private haEcosystem: HaEcosystemState = createEmptyEcosystemState();
   private network: NetworkState = createEmptyNetworkState();
@@ -150,6 +190,8 @@ export class DashboardStore extends EventEmitter {
     totalErrors15m: 0,
     podErrors: [],
     systemdErrors: [],
+    backupErrors: [],
+    ddnsErrors: [],
   };
 
   private cachedSnapshot: DashboardSnapshot;
@@ -208,7 +250,9 @@ export class DashboardStore extends EventEmitter {
     events: K8sEventItem[];
     argoApps: ArgoAppSummary[];
     certs: CertSummary[];
+    pvcs?: PvcSummary[];
     longhornVolumes: LonghornVolumeSummary[];
+    longhornNodeDisks?: LonghornNodeDiskSummary[];
     volsyncBackups: BackupSummary[];
   }): void {
     // Merge existing influx host metrics & history onto nodes
@@ -217,11 +261,15 @@ export class DashboardStore extends EventEmitter {
       const prev = prevByName.get(n.name);
       return {
         ...n,
+        cpuCores: n.cpuCores || prev?.cpuCores,
         cpuPct: prev && prev.cpuPct > 0 && n.cpuPct === 0 ? prev.cpuPct : n.cpuPct,
+        iowaitPct: prev ? prev.iowaitPct : n.iowaitPct,
         memPct: prev && prev.memPct > 0 && n.memPct === 0 ? prev.memPct : n.memPct,
         memUsedGiB: prev ? prev.memUsedGiB || n.memUsedGiB : n.memUsedGiB,
         memTotalGiB: prev ? prev.memTotalGiB || n.memTotalGiB : n.memTotalGiB,
         swapPct: prev ? prev.swapPct : n.swapPct,
+        swapUsedGiB: prev ? prev.swapUsedGiB : n.swapUsedGiB,
+        swapTotalGiB: prev ? prev.swapTotalGiB : n.swapTotalGiB,
         diskPct: prev ? prev.diskPct : n.diskPct,
         diskUsedGiB: prev ? prev.diskUsedGiB : n.diskUsedGiB,
         diskTotalGiB: prev ? prev.diskTotalGiB : n.diskTotalGiB,
@@ -230,6 +278,9 @@ export class DashboardStore extends EventEmitter {
         load5: prev ? prev.load5 : n.load5,
         netRxMbps: prev ? prev.netRxMbps : n.netRxMbps,
         netTxMbps: prev ? prev.netTxMbps : n.netTxMbps,
+        netDropsPerMin: prev ? prev.netDropsPerMin : n.netDropsPerMin,
+        netErrorsPerMin: prev ? prev.netErrorsPerMin : n.netErrorsPerMin,
+        wgLastHandshakeAgeSec: prev ? prev.wgLastHandshakeAgeSec : n.wgLastHandshakeAgeSec,
         uptimeSec: prev ? prev.uptimeSec : n.uptimeSec,
         history: this.nodeHistory.get(n.name) || n.history || [],
       };
@@ -241,8 +292,14 @@ export class DashboardStore extends EventEmitter {
     this.k8sEvents = data.events;
     this.argoApps = data.argoApps;
     this.certs = data.certs;
+    if (data.pvcs) {
+      this.pvcs = data.pvcs;
+    }
     if (data.longhornVolumes.length > 0) {
       this.longhornVolumes = data.longhornVolumes;
+    }
+    if (data.longhornNodeDisks) {
+      this.longhornNodeDisks = data.longhornNodeDisks;
     }
 
     const cronBackups: BackupSummary[] = data.cronJobs
@@ -273,10 +330,13 @@ export class DashboardStore extends EventEmitter {
         Pick<
           NodeSummary,
           | "cpuPct"
+          | "iowaitPct"
           | "memPct"
           | "memUsedGiB"
           | "memTotalGiB"
           | "swapPct"
+          | "swapUsedGiB"
+          | "swapTotalGiB"
           | "diskPct"
           | "diskUsedGiB"
           | "diskTotalGiB"
@@ -285,6 +345,8 @@ export class DashboardStore extends EventEmitter {
           | "load5"
           | "netRxMbps"
           | "netTxMbps"
+          | "netDropsPerMin"
+          | "netErrorsPerMin"
           | "uptimeSec"
         >
       >
@@ -297,10 +359,13 @@ export class DashboardStore extends EventEmitter {
       const merged: NodeSummary = {
         ...node,
         cpuPct: m.cpuPct ?? node.cpuPct,
+        iowaitPct: m.iowaitPct ?? node.iowaitPct,
         memPct: m.memPct ?? node.memPct,
         memUsedGiB: m.memUsedGiB ?? node.memUsedGiB,
         memTotalGiB: m.memTotalGiB ?? node.memTotalGiB,
         swapPct: m.swapPct ?? node.swapPct,
+        swapUsedGiB: m.swapUsedGiB ?? node.swapUsedGiB,
+        swapTotalGiB: m.swapTotalGiB ?? node.swapTotalGiB,
         diskPct: m.diskPct ?? node.diskPct,
         diskUsedGiB: m.diskUsedGiB ?? node.diskUsedGiB,
         diskTotalGiB: m.diskTotalGiB ?? node.diskTotalGiB,
@@ -309,6 +374,8 @@ export class DashboardStore extends EventEmitter {
         load5: m.load5 ?? node.load5,
         netRxMbps: m.netRxMbps ?? node.netRxMbps,
         netTxMbps: m.netTxMbps ?? node.netTxMbps,
+        netDropsPerMin: m.netDropsPerMin ?? node.netDropsPerMin,
+        netErrorsPerMin: m.netErrorsPerMin ?? node.netErrorsPerMin,
         uptimeSec: m.uptimeSec !== undefined ? m.uptimeSec : node.uptimeSec,
       };
       const ring = this.nodeHistory.get(node.name) || [];
@@ -328,15 +395,34 @@ export class DashboardStore extends EventEmitter {
     this.scheduleRecompute();
   }
 
+  mergeNodeWireGuardHandshakes(ageByIp: Map<string, number>): void {
+    if (ageByIp.size === 0) return;
+    let changed = false;
+    this.nodes = this.nodes.map((node) => {
+      if (!node.ip) return node;
+      const age = ageByIp.get(node.ip);
+      if (age === undefined) return node;
+      changed = true;
+      return {
+        ...node,
+        wgLastHandshakeAgeSec: age,
+      };
+    });
+    if (changed) this.scheduleRecompute();
+  }
+
   setStorageState(data: {
     scrutinyDrives?: ScrutinyDriveSummary[];
     longhornVolumes?: LonghornVolumeSummary[];
+    longhornNodeDisks?: LonghornNodeDiskSummary[];
     longhornCapacityPct?: number | null;
     longhornUsedBytes?: number;
     longhornTotalBytes?: number;
+    zfsPools?: ZfsPoolSummary[];
   }): void {
     if (data.scrutinyDrives) this.scrutinyDrives = data.scrutinyDrives;
     if (data.longhornVolumes) this.longhornVolumes = data.longhornVolumes;
+    if (data.longhornNodeDisks) this.longhornNodeDisks = data.longhornNodeDisks;
     if (data.longhornCapacityPct !== undefined) {
       this.longhornCapacityPct = data.longhornCapacityPct;
     }
@@ -346,6 +432,12 @@ export class DashboardStore extends EventEmitter {
     if (data.longhornTotalBytes !== undefined) {
       this.longhornTotalBytes = data.longhornTotalBytes;
     }
+    if (data.zfsPools) this.zfsPools = data.zfsPools;
+    this.scheduleRecompute();
+  }
+
+  setUpsState(ups: UpsSummary[]): void {
+    this.ups = ups;
     this.scheduleRecompute();
   }
 
@@ -378,12 +470,16 @@ export class DashboardStore extends EventEmitter {
     events: K8sEventItem[];
     argoApps: ArgoAppSummary[];
     certs: CertSummary[];
+    pvcs?: PvcSummary[];
     longhornVolumes: LonghornVolumeSummary[];
+    longhornNodeDisks?: LonghornNodeDiskSummary[];
     longhornCapacityPct: number;
     longhornUsedBytes: number;
     longhornTotalBytes: number;
     scrutinyDrives: ScrutinyDriveSummary[];
     backups: BackupSummary[];
+    zfsPools?: ZfsPoolSummary[];
+    ups?: UpsSummary[];
     homeAssistant: HomeAssistantState;
     haEcosystem: HaEcosystemState;
     network: NetworkState;
@@ -396,12 +492,16 @@ export class DashboardStore extends EventEmitter {
     this.k8sEvents = parts.events;
     this.argoApps = parts.argoApps;
     this.certs = parts.certs;
+    this.pvcs = parts.pvcs || [];
     this.longhornVolumes = parts.longhornVolumes;
+    this.longhornNodeDisks = parts.longhornNodeDisks || [];
     this.longhornCapacityPct = parts.longhornCapacityPct;
     this.longhornUsedBytes = parts.longhornUsedBytes;
     this.longhornTotalBytes = parts.longhornTotalBytes;
     this.scrutinyDrives = parts.scrutinyDrives;
     this.backups = parts.backups;
+    this.zfsPools = parts.zfsPools || [];
+    this.ups = parts.ups || [];
     this.homeAssistant = parts.homeAssistant;
     this.haEcosystem = parts.haEcosystem;
     this.network = parts.network;
@@ -444,7 +544,7 @@ export class DashboardStore extends EventEmitter {
       ...this.homeAssistant,
       unavailableEntities: this.homeAssistant.unavailableEntities.map((e) => ({
         ...e,
-        ignored: isEntityIgnored(e.entityId, matchers),
+        ignored: isEntityIgnored(e.entityId, matchers, e.integration),
       })),
     };
 
@@ -456,11 +556,16 @@ export class DashboardStore extends EventEmitter {
         pods: this.pods,
         workloads: this.workloads,
         cronJobs: this.cronJobs,
+        events: this.k8sEvents,
         argoApps: this.argoApps,
         certs: this.certs,
+        pvcs: this.pvcs,
         longhornVolumes: this.longhornVolumes,
+        longhornNodeDisks: this.longhornNodeDisks,
         scrutinyDrives: this.scrutinyDrives,
         backups: this.backups,
+        zfsPools: this.zfsPools,
+        ups: this.ups,
         homeAssistant: haWithIgnores,
         haEcosystem: this.haEcosystem,
         network: this.network,
@@ -558,15 +663,19 @@ export class DashboardStore extends EventEmitter {
         events: this.k8sEvents,
         argoApps: this.argoApps,
         certs: this.certs,
+        pvcs: this.pvcs,
       },
       storage: {
         longhornVolumes: this.longhornVolumes,
+        longhornNodeDisks: this.longhornNodeDisks,
         longhornCapacityPct: this.longhornCapacityPct,
         longhornUsedBytes: this.longhornUsedBytes,
         longhornTotalBytes: this.longhornTotalBytes,
         scrutinyDrives: this.scrutinyDrives,
         backups: this.backups,
+        zfsPools: this.zfsPools,
       },
+      ups: this.ups,
       homeAssistant: haWithIgnores,
       haEcosystem: this.haEcosystem,
       network: this.network,

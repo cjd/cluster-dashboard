@@ -20,7 +20,10 @@ export class HaEcosystemCollector {
     bridgeState: "unknown",
     devicesTotal: 0,
     devicesOffline: [],
+    lowLqiDevices: [],
   };
+  private z2mAvailability = new Map<string, string>();
+  private z2mLqi = new Map<string, number>();
 
   constructor(store: DashboardStore, getConfig: () => AppConfig) {
     this.store = store;
@@ -60,6 +63,8 @@ export class HaEcosystemCollector {
           "$SYS/broker/load/messages/received/1min",
           "zigbee2mqtt/bridge/state",
           "zigbee2mqtt/bridge/devices",
+          "zigbee2mqtt/+/availability",
+          "zigbee2mqtt/+",
         ]);
         this.store.setHaEcosystemState({
           mqtt: this.mqttState,
@@ -113,6 +118,42 @@ export class HaEcosystemCollector {
           } catch {
             // ignore malformed JSON
           }
+        } else if (
+          topic.startsWith("zigbee2mqtt/") &&
+          topic.endsWith("/availability")
+        ) {
+          const devName = topic.slice(
+            "zigbee2mqtt/".length,
+            -"/availability".length
+          );
+          if (devName && devName !== "bridge") {
+            let stateStr = txt.trim();
+            try {
+              const parsed = JSON.parse(txt);
+              stateStr = String(parsed?.state || txt).trim();
+            } catch {
+              // plain string
+            }
+            this.z2mAvailability.set(devName, stateStr.toLowerCase());
+            this.refreshZ2mDerivedFields();
+          }
+        } else if (
+          topic.startsWith("zigbee2mqtt/") &&
+          !topic.startsWith("zigbee2mqtt/bridge")
+        ) {
+          const devName = topic.slice("zigbee2mqtt/".length);
+          if (devName && !devName.includes("/")) {
+            try {
+              const parsed = JSON.parse(txt);
+              const lqi = Number(parsed?.linkquality);
+              if (Number.isFinite(lqi) && lqi >= 0) {
+                this.z2mLqi.set(devName, Math.round(lqi));
+                this.refreshZ2mDerivedFields();
+              }
+            } catch {
+              // ignore non-JSON payloads
+            }
+          }
         }
         this.store.setHaEcosystemState({
           mqtt: { ...this.mqttState },
@@ -124,8 +165,29 @@ export class HaEcosystemCollector {
     }
   }
 
+  private refreshZ2mDerivedFields(): void {
+    const lowThresh = this.getConfig().thresholds.z2mLowLqiWarn;
+    const devicesOffline = Array.from(this.z2mAvailability.entries())
+      .filter(([, st]) => st === "offline")
+      .map(([name]) => name)
+      .sort((a, b) => a.localeCompare(b));
+
+    const offlineSet = new Set(devicesOffline);
+    const lowLqiDevices = Array.from(this.z2mLqi.entries())
+      .filter(([name, lqi]) => !offlineSet.has(name) && lqi < lowThresh)
+      .map(([name, lqi]) => ({ name, lqi }))
+      .sort((a, b) => a.lqi - b.lqi || a.name.localeCompare(b.name));
+
+    this.z2mState = {
+      ...this.z2mState,
+      devicesOffline,
+      lowLqiDevices,
+    };
+  }
+
   async poll(): Promise<void> {
     const start = Date.now();
+    this.refreshZ2mDerivedFields();
     const [frigate, esphome, mariadb] = await Promise.all([
       this.pollFrigate(),
       this.pollEsphome(),
@@ -175,10 +237,46 @@ export class HaEcosystemCollector {
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const data = (await res.json()) as Record<string, any>;
 
-      const detectors = Object.values(data.detectors || {}) as Array<Record<string, any>>;
+      const detectorEntries = Object.entries(data.detectors || {}) as Array<
+        [string, Record<string, any>]
+      >;
+      const detectorNames = detectorEntries.map(([name]) => name);
+      const hasCoralDetector = detectorNames.some((n) =>
+        n.toLowerCase().includes("coral")
+      );
+      const primaryDet =
+        detectorEntries.find(([n]) => n.toLowerCase().includes("coral"))?.[1] ??
+        detectorEntries[0]?.[1];
+
       const coralInferenceMs =
-        detectors.length > 0 && Number.isFinite(Number(detectors[0].inference_speed))
-          ? Number(Number(detectors[0].inference_speed).toFixed(1))
+        primaryDet && Number.isFinite(Number(primaryDet.inference_speed))
+          ? Number(Number(primaryDet.inference_speed).toFixed(1))
+          : null;
+      const coralTempC =
+        primaryDet && Number.isFinite(Number(primaryDet.temperature))
+          ? Number(Number(primaryDet.temperature).toFixed(1))
+          : null;
+
+      const recStore = data.service?.storage?.["/media/frigate/recordings"];
+      const recTotalMb = Number(recStore?.total ?? 0);
+      const recordingsPct =
+        recTotalMb > 0 && Number.isFinite(Number(recStore?.used))
+          ? Number(((Number(recStore.used) / recTotalMb) * 100).toFixed(1))
+          : null;
+      const recordingsFreeGiB =
+        recTotalMb > 0 && Number.isFinite(Number(recStore?.free))
+          ? Number((Number(recStore.free) / 1024).toFixed(1))
+          : null;
+
+      const shmStore = data.service?.storage?.["/dev/shm"];
+      const shmTotalMb = Number(shmStore?.total ?? 0);
+      const shmPct =
+        shmTotalMb > 0 && Number.isFinite(Number(shmStore?.used))
+          ? Number(((Number(shmStore.used) / shmTotalMb) * 100).toFixed(1))
+          : null;
+      const shmFreeMiB =
+        shmTotalMb > 0 && Number.isFinite(Number(shmStore?.free))
+          ? Math.round(Number(shmStore.free))
           : null;
 
       const cameras: FrigateCameraStatus[] = Object.entries(data.cameras || {}).map(
@@ -189,6 +287,17 @@ export class HaEcosystemCollector {
             fps: Number(fps.toFixed(1)),
             detectionFps: Number(Number(c?.detection_fps ?? 0).toFixed(1)),
             processFps: Number(Number(c?.process_fps ?? 0).toFixed(1)),
+            skippedFps: Number(Number(c?.skipped_fps ?? 0).toFixed(1)),
+            reconnects1h: Number.isFinite(Number(c?.reconnects_last_hour))
+              ? Number(c.reconnects_last_hour)
+              : 0,
+            stalls1h: Number.isFinite(Number(c?.stalls_last_hour))
+              ? Number(c.stalls_last_hour)
+              : 0,
+            connectionQuality:
+              typeof c?.connection_quality === "string"
+                ? c.connection_quality
+                : undefined,
             capturePid: c?.pid ?? null,
             offline: fps <= 0,
           };
@@ -198,6 +307,13 @@ export class HaEcosystemCollector {
       return {
         online: true,
         coralInferenceMs,
+        coralTempC,
+        hasCoralDetector,
+        detectorNames,
+        recordingsPct,
+        recordingsFreeGiB,
+        shmPct,
+        shmFreeMiB,
         memPct,
         memUsedMiB,
         memLimitMiB,
@@ -207,6 +323,13 @@ export class HaEcosystemCollector {
       return {
         online: false,
         coralInferenceMs: null,
+        coralTempC: null,
+        hasCoralDetector: undefined,
+        detectorNames: [],
+        recordingsPct: null,
+        recordingsFreeGiB: null,
+        shmPct: null,
+        shmFreeMiB: null,
         memPct,
         memUsedMiB,
         memLimitMiB,
@@ -229,7 +352,13 @@ export class HaEcosystemCollector {
       });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const data = (await res.json()) as {
-        configured?: Array<{ name: string; current_version?: string }>;
+        configured?: Array<{
+          name: string;
+          state?: string;
+          current_version?: string;
+          deployed_version?: string;
+          update_available?: boolean;
+        }>;
         online?: Record<string, boolean>;
       };
 
@@ -237,13 +366,30 @@ export class HaEcosystemCollector {
       const onlineMap = data.online || {};
       const devicesOffline: string[] = [];
       let devicesOnline = 0;
+      let updatesAvailable = 0;
 
       for (const dev of configured) {
-        if (onlineMap[dev.name] === false) {
+        const isOnline =
+          dev.state === "online" ||
+          (dev.state !== "offline" && onlineMap[dev.name] === true);
+        const isOffline =
+          dev.state === "offline" ||
+          (dev.state !== "online" && onlineMap[dev.name] === false);
+
+        if (isOffline) {
           devicesOffline.push(dev.name);
-        } else if (onlineMap[dev.name] === true) {
+        } else if (isOnline) {
           devicesOnline += 1;
         }
+
+        const hasUpdate =
+          dev.update_available === true ||
+          Boolean(
+            dev.deployed_version &&
+              dev.current_version &&
+              dev.deployed_version !== dev.current_version
+          );
+        if (hasUpdate) updatesAvailable += 1;
       }
 
       return {
@@ -251,7 +397,7 @@ export class HaEcosystemCollector {
         devicesTotal: configured.length,
         devicesOnline,
         devicesOffline,
-        updatesAvailable: 0,
+        updatesAvailable,
         buildersReady,
         buildersTotal,
       };

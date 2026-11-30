@@ -6,6 +6,8 @@ export class SecurityCollector {
   private readonly store: DashboardStore;
   private readonly getConfig: () => AppConfig;
   private timer: NodeJS.Timeout | null = null;
+  private initialized = false;
+  private seenDecisionFirstSeen = new Map<number, number>();
 
   constructor(store: DashboardStore, getConfig: () => AppConfig) {
     this.store = store;
@@ -47,9 +49,31 @@ export class SecurityCollector {
       const decisions = Array.isArray(raw) ? raw : [];
 
       const scenarioCounts = new Map<string, number>();
+      const activeIds = new Set<number>();
+      const nowMs = Date.now();
+      const cutoffMs = nowMs - 15 * 60_000;
+
       for (const d of decisions) {
         const sc = d.scenario || "unknown";
         scenarioCounts.set(sc, (scenarioCounts.get(sc) || 0) + 1);
+        activeIds.add(d.id);
+        if (!this.seenDecisionFirstSeen.has(d.id)) {
+          // Seed initial startup snapshot in the past so pre-existing bans do not trigger a surge alert
+          this.seenDecisionFirstSeen.set(
+            d.id,
+            this.initialized ? nowMs : nowMs - 16 * 60_000
+          );
+        }
+      }
+      this.initialized = true;
+
+      let newBans15m = 0;
+      for (const [id, ts] of this.seenDecisionFirstSeen.entries()) {
+        if (!activeIds.has(id)) {
+          this.seenDecisionFirstSeen.delete(id);
+        } else if (ts >= cutoffMs) {
+          newBans15m += 1;
+        }
       }
 
       const topScenarios = Array.from(scenarioCounts.entries())
@@ -61,6 +85,7 @@ export class SecurityCollector {
         crowdsec: {
           online: true,
           activeBans: decisions.length,
+          newBans15m,
           topScenarios,
           recentDecisions: decisions.slice(0, 15),
         },

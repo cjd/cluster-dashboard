@@ -4,17 +4,23 @@ import type {
   CertSummary,
   CollectorHealth,
   CronJobSummary,
+  GroupedIssueChild,
   HaEcosystemState,
   HomeAssistantState,
   Issue,
+  K8sEventItem,
   LokiErrorSummary,
+  LonghornNodeDiskSummary,
   LonghornVolumeSummary,
   NetworkState,
   NodeSummary,
   PodSummary,
+  PvcSummary,
   ScrutinyDriveSummary,
   Severity,
+  UpsSummary,
   WorkloadSummary,
+  ZfsPoolSummary,
 } from "@cluster-dashboard/shared";
 import type { AppConfig } from "../config.js";
 import type { DashboardDatabase } from "../db/database.js";
@@ -25,11 +31,16 @@ export interface RulesInputState {
   pods: PodSummary[];
   workloads: WorkloadSummary[];
   cronJobs: CronJobSummary[];
+  events?: K8sEventItem[];
   argoApps: ArgoAppSummary[];
   certs: CertSummary[];
+  pvcs?: PvcSummary[];
   longhornVolumes: LonghornVolumeSummary[];
+  longhornNodeDisks?: LonghornNodeDiskSummary[];
   scrutinyDrives: ScrutinyDriveSummary[];
   backups: BackupSummary[];
+  zfsPools?: ZfsPoolSummary[];
+  ups?: UpsSummary[];
   homeAssistant: HomeAssistantState;
   haEcosystem: HaEcosystemState;
   network: NetworkState;
@@ -74,11 +85,18 @@ export class HysteresisTracker {
   }
 }
 
-export function compileIgnoreMatchers(patterns: string[]): Array<(id: string) => boolean> {
+export type HaIgnoreMatcher = (id: string, integration?: string) => boolean;
+
+export function compileIgnoreMatchers(patterns: string[]): HaIgnoreMatcher[] {
   return patterns
     .map((p) => p.trim())
     .filter(Boolean)
     .map((pattern) => {
+      if (pattern.toLowerCase().startsWith("integration:")) {
+        const target = pattern.slice("integration:".length).trim().toLowerCase();
+        return (_id: string, integration?: string) =>
+          Boolean(integration && integration.toLowerCase() === target);
+      }
       try {
         const re = new RegExp(pattern, "i");
         return (id: string) => re.test(id);
@@ -91,9 +109,10 @@ export function compileIgnoreMatchers(patterns: string[]): Array<(id: string) =>
 
 export function isEntityIgnored(
   entityId: string,
-  matchers: Array<(id: string) => boolean>
+  matchers: HaIgnoreMatcher[],
+  integration?: string
 ): boolean {
-  return matchers.some((m) => m(entityId));
+  return matchers.some((m) => m(entityId, integration));
 }
 
 const CRITICAL_POD_REASONS = new Set([
@@ -105,6 +124,19 @@ const CRITICAL_POD_REASONS = new Set([
   "CreateContainerError",
   "RunContainerError",
 ]);
+
+const TRACKED_EVENT_REASONS = new Set([
+  "FailedScheduling",
+  "FailedMount",
+  "FailedAttachVolume",
+  "Evicted",
+  "Unhealthy",
+  "FailedCreatePodSandBox",
+  "VolumeConditionAbnormal",
+]);
+
+const IMMEDIATE_EVENT_REASONS = new Set(["Evicted", "FailedAttachVolume"]);
+const CRITICAL_PROBES = new Set(["dex", "traefik-sso", "nas-ssh"]);
 
 const SEVERITY_ORDER: Record<Severity, number> = {
   critical: 0,
@@ -171,8 +203,59 @@ export function evaluateRules(
     }
   }
 
-  // 2. Nodes
+  // 2. Nodes & Control-Plane Quorum
+  const cpNodes = state.nodes.filter((n) =>
+    n.roles.some((r) => r === "control-plane" || r === "master")
+  );
+  if (cpNodes.length >= 3) {
+    const readyCp = cpNodes.filter((n) => n.ready).length;
+    if (readyCp < cpNodes.length) {
+      const quorumLost = readyCp <= Math.floor(cpNodes.length / 2);
+      const downCpNames = cpNodes
+        .filter((n) => !n.ready)
+        .map((n) => n.name)
+        .join(", ");
+      addIssue(
+        "k8s:control-plane:quorum",
+        quorumLost ? "critical" : "warning",
+        "kubernetes",
+        "control-plane",
+        quorumLost
+          ? `Control-plane etcd quorum at risk (${readyCp}/${cpNodes.length})`
+          : `Control-plane degraded (${readyCp}/${cpNodes.length} masters ready)`,
+        `Control-plane node(s) NotReady: ${downCpNames}`,
+        {
+          metric: `${readyCp}/${cpNodes.length}`,
+          deepLink: `${links.headlamp}/c/main/nodes`,
+        }
+      );
+    }
+  }
+
+  const kubeVipDs = state.workloads.find(
+    (w) =>
+      w.kind === "DaemonSet" &&
+      w.namespace === "kube-system" &&
+      w.name === "kube-vip-ds"
+  );
+  if (kubeVipDs && kubeVipDs.desired > 0 && kubeVipDs.ready < kubeVipDs.desired) {
+    addIssue(
+      "k8s:kube-vip:degraded",
+      kubeVipDs.ready === 0 ? "critical" : "warning",
+      "kubernetes",
+      "daemonset/kube-system/kube-vip-ds",
+      `kube-vip API VIP degraded (${kubeVipDs.ready}/${kubeVipDs.desired})`,
+      "HA control-plane virtual IP DaemonSet has unready replicas",
+      {
+        metric: `${kubeVipDs.ready}/${kubeVipDs.desired}`,
+        deepLink: links.headlamp,
+      }
+    );
+  }
+
   for (const node of state.nodes) {
+    const nt = { ...t, ...(config.nodeOverrides?.[node.name] || {}) };
+
     if (!node.ready) {
       addIssue(
         `node:notready:${node.name}`,
@@ -228,8 +311,8 @@ export function evaluateRules(
       );
     }
 
-    if (checkSustained(`node:cpu:${node.name}`, node.cpuPct >= t.nodeCpuWarnPct)) {
-      const crit = node.cpuPct >= t.nodeCpuCritPct;
+    if (checkSustained(`node:cpu:${node.name}`, node.cpuPct >= nt.nodeCpuWarnPct)) {
+      const crit = node.cpuPct >= nt.nodeCpuCritPct;
       addIssue(
         `node:cpu:${node.name}`,
         crit ? "critical" : "warning",
@@ -241,8 +324,24 @@ export function evaluateRules(
       );
     }
 
-    if (checkSustained(`node:mem:${node.name}`, node.memPct >= t.nodeMemWarnPct)) {
-      const crit = node.memPct >= t.nodeMemCritPct;
+    if (
+      node.iowaitPct !== undefined &&
+      checkSustained(`node:iowait:${node.name}`, node.iowaitPct >= nt.nodeIowaitWarnPct)
+    ) {
+      const crit = node.iowaitPct >= nt.nodeIowaitCritPct;
+      addIssue(
+        `node:iowait:${node.name}`,
+        crit ? "critical" : "warning",
+        "system",
+        `node/${node.name}`,
+        `High disk I/O wait on ${node.name}`,
+        `Sustained CPU iowait at ${node.iowaitPct.toFixed(1)}%`,
+        { metric: `${node.iowaitPct.toFixed(1)}% iowait`, deepLink: links.grafana }
+      );
+    }
+
+    if (checkSustained(`node:mem:${node.name}`, node.memPct >= nt.nodeMemWarnPct)) {
+      const crit = node.memPct >= nt.nodeMemCritPct;
       addIssue(
         `node:mem:${node.name}`,
         crit ? "critical" : "warning",
@@ -254,8 +353,43 @@ export function evaluateRules(
       );
     }
 
-    if (checkSustained(`node:disk:${node.name}`, node.diskPct >= t.nodeDiskWarnPct)) {
-      const crit = node.diskPct >= t.nodeDiskCritPct;
+    const swapPressured =
+      node.swapPct >= nt.nodeSwapWarnPct &&
+      (node.memPct >= t.nodeSwapMemFloorPct || (node.swapUsedGiB ?? 0) >= 2);
+    if (checkSustained(`node:swap:${node.name}`, swapPressured)) {
+      addIssue(
+        `node:swap:${node.name}`,
+        "warning",
+        "system",
+        `node/${node.name}`,
+        `Swap pressure on ${node.name}`,
+        `Swap at ${node.swapPct.toFixed(0)}% while RAM is at ${node.memPct.toFixed(1)}%`,
+        { metric: `${node.swapPct.toFixed(0)}% swap`, deepLink: links.grafana }
+      );
+    }
+
+    const cores = node.cpuCores || 4;
+    const loadPerCore = node.load5 / cores;
+    if (
+      checkSustained(
+        `node:load:${node.name}`,
+        loadPerCore >= nt.nodeLoadPerCoreWarn
+      )
+    ) {
+      const crit = loadPerCore >= nt.nodeLoadPerCoreCrit;
+      addIssue(
+        `node:load:${node.name}`,
+        crit ? "critical" : "warning",
+        "system",
+        `node/${node.name}`,
+        `High load average on ${node.name}`,
+        `5m load ${node.load5.toFixed(2)} across ${cores} cores (${loadPerCore.toFixed(2)}/core)`,
+        { metric: `load ${node.load5.toFixed(1)}`, deepLink: links.grafana }
+      );
+    }
+
+    if (checkSustained(`node:disk:${node.name}`, node.diskPct >= nt.nodeDiskWarnPct)) {
+      const crit = node.diskPct >= nt.nodeDiskCritPct;
       addIssue(
         `node:disk:${node.name}`,
         crit ? "critical" : "warning",
@@ -269,9 +403,9 @@ export function evaluateRules(
 
     if (
       node.tempC !== null &&
-      checkSustained(`node:temp:${node.name}`, node.tempC >= t.nodeTempWarnC)
+      checkSustained(`node:temp:${node.name}`, node.tempC >= nt.nodeTempWarnC)
     ) {
-      const crit = node.tempC >= t.nodeTempCritC;
+      const crit = node.tempC >= nt.nodeTempCritC;
       addIssue(
         `node:temp:${node.name}`,
         crit ? "critical" : "warning",
@@ -280,6 +414,64 @@ export function evaluateRules(
         `High temperature on ${node.name}`,
         `System temperature at ${node.tempC.toFixed(1)}°C`,
         { metric: `${node.tempC.toFixed(1)}°C`, deepLink: links.grafana }
+      );
+    }
+
+    const netErrs = node.netErrorsPerMin ?? 0;
+    const netDrops = node.netDropsPerMin ?? 0;
+    if (
+      checkSustained(
+        `node:net:${node.name}`,
+        netErrs >= t.nodeNetErrorsWarnPerMin || netDrops >= t.nodeNetDropsWarnPerMin
+      )
+    ) {
+      addIssue(
+        `node:net:${node.name}`,
+        "warning",
+        "network",
+        `node/${node.name}`,
+        `NIC drops/errors on ${node.name}`,
+        `${netErrs.toFixed(0)} errors/min, ${netDrops.toFixed(0)} drops/min across host NICs`,
+        {
+          metric: `${Math.round(netErrs + netDrops)}/min`,
+          deepLink: links.grafana,
+        }
+      );
+    }
+
+    if (
+      node.uptimeSec !== null &&
+      node.uptimeSec > 0 &&
+      node.uptimeSec < t.nodeRebootWarnSec
+    ) {
+      addIssue(
+        `node:reboot:${node.name}`,
+        "warning",
+        "system",
+        `node/${node.name}`,
+        `Recent reboot on ${node.name}`,
+        `Node booted ${Math.max(1, Math.round(node.uptimeSec / 60))}m ago`,
+        { metric: `${Math.max(1, Math.round(node.uptimeSec / 60))}m up`, deepLink: links.grafana }
+      );
+    }
+
+    if (
+      node.isRemote &&
+      node.wgLastHandshakeAgeSec !== undefined &&
+      node.wgLastHandshakeAgeSec !== null &&
+      node.wgLastHandshakeAgeSec > t.wgHandshakeWarnSec
+    ) {
+      addIssue(
+        `node:wg:${node.name}`,
+        "warning",
+        "network",
+        `node/${node.name}`,
+        `Stale WireGuard handshake on ${node.name}`,
+        `Last router wg0 handshake ${Math.round(node.wgLastHandshakeAgeSec / 60)}m ago (${node.ip})`,
+        {
+          metric: `${Math.round(node.wgLastHandshakeAgeSec / 60)}m stale`,
+          deepLink: links.grafana,
+        }
       );
     }
   }
@@ -399,6 +591,24 @@ export function evaluateRules(
       );
     }
 
+    if (
+      pod.cpuLimitPct !== null &&
+      checkSustained(`pod:cpulimit:${ref}`, pod.cpuLimitPct >= t.podCpuLimitWarnPct)
+    ) {
+      addIssue(
+        `pod:cpulimit:${ref}`,
+        "warning",
+        "kubernetes",
+        `pod/${ref}`,
+        `${pod.name} near CPU limit`,
+        `Using ${pod.cpuMillicores}m of ${pod.cpuLimitMillicores}m limit (${pod.cpuLimitPct.toFixed(0)}%)`,
+        {
+          metric: `${pod.cpuLimitPct.toFixed(0)}% CPU`,
+          deepLink: `${links.headlamp}/c/main/pods/${pod.namespace}/${pod.name}`,
+        }
+      );
+    }
+
     if (pod.volsyncStatus === "error" || pod.volsyncStatus === "restarting") {
       addIssue(
         `volsync:sidecar:${ref}`,
@@ -444,10 +654,11 @@ export function evaluateRules(
     }
   }
 
-  // 4. CronJobs & Backups
+  // 4. CronJobs, PVCs, Events & Backups
   for (const cj of state.cronJobs) {
-    if (!cj.suspend && cj.lastRunStatus === "failed") {
-      const isBackup = cj.name.includes("backup");
+    if (cj.suspend) continue;
+    const isBackup = cj.name.includes("backup");
+    if (cj.lastRunStatus === "failed") {
       addIssue(
         `cronjob:failed:${cj.namespace}/${cj.name}`,
         isBackup ? "critical" : "warning",
@@ -466,6 +677,92 @@ export function evaluateRules(
         }
       );
     }
+
+    const maxAgeHours = config.cronJobMaxAgeHours?.[cj.name];
+    if (maxAgeHours && maxAgeHours > 0 && cj.lastRunStatus !== "running" && cj.lastSuccessfulAt) {
+      const ageHours = (nowMs - Date.parse(cj.lastSuccessfulAt)) / 3_600_000;
+      if (Number.isFinite(ageHours) && ageHours > maxAgeHours) {
+        addIssue(
+          `cronjob:overdue:${cj.namespace}/${cj.name}`,
+          isBackup ? "critical" : "warning",
+          isBackup ? "backups" : "kubernetes",
+          `cronjob/${cj.namespace}/${cj.name}`,
+          `CronJob ${cj.name} overdue`,
+          `Last succeeded ${Math.round(ageHours)}h ago (expected <= ${maxAgeHours}h, schedule ${cj.schedule})`,
+          {
+            metric: `${Math.round(ageHours)}h ago`,
+            deepLink: links.headlamp,
+            actionHint: {
+              type: "k8s.cronjob.trigger",
+              label: "Trigger Now",
+              target: { namespace: cj.namespace, name: cj.name },
+            },
+          }
+        );
+      }
+    }
+  }
+
+  for (const pvc of state.pvcs || []) {
+    if (pvc.phase === "Lost") {
+      addIssue(
+        `pvc:status:${pvc.namespace}/${pvc.name}`,
+        "critical",
+        "storage",
+        `pvc/${pvc.namespace}/${pvc.name}`,
+        `PVC ${pvc.name} is Lost`,
+        `PersistentVolumeClaim in ${pvc.namespace} is in Lost phase`,
+        { metric: "Lost", deepLink: links.longhorn }
+      );
+    } else if (pvc.phase === "Pending" && pvc.createdAt) {
+      const ageSec = (nowMs - Date.parse(pvc.createdAt)) / 1000;
+      if (Number.isFinite(ageSec) && ageSec >= t.podPendingWarnSec) {
+        addIssue(
+          `pvc:status:${pvc.namespace}/${pvc.name}`,
+          "warning",
+          "storage",
+          `pvc/${pvc.namespace}/${pvc.name}`,
+          `PVC ${pvc.name} stuck Pending`,
+          `PVC in ${pvc.namespace} pending for ${Math.round(ageSec / 60)}m`,
+          { metric: "Pending", deepLink: links.longhorn }
+        );
+      }
+    }
+  }
+
+  const failingPodRefs = new Set(
+    rawIssues
+      .filter((i) => i.id.startsWith("pod:fail:"))
+      .map((i) => i.id.slice("pod:fail:".length))
+  );
+  const seenEventIds = new Set<string>();
+  const eventWindowMs = t.k8sEventWindowMin * 60_000;
+  for (const ev of state.events || []) {
+    if (!TRACKED_EVENT_REASONS.has(ev.reason)) continue;
+    const evMs = Date.parse(ev.lastSeen);
+    if (!Number.isFinite(evMs) || nowMs - evMs > eventWindowMs) continue;
+    const minCount = IMMEDIATE_EVENT_REASONS.has(ev.reason)
+      ? 1
+      : t.k8sEventWarnCount;
+    if (ev.count < minCount) continue;
+    if (
+      ev.involvedKind === "Pod" &&
+      failingPodRefs.has(`${ev.namespace}/${ev.involvedName}`)
+    ) {
+      continue;
+    }
+    const id = `k8s:event:${ev.namespace}/${ev.involvedName}:${ev.reason}`;
+    if (seenEventIds.has(id)) continue;
+    seenEventIds.add(id);
+    addIssue(
+      id,
+      "warning",
+      "kubernetes",
+      `${ev.namespace}/${ev.involvedName}`,
+      `K8s ${ev.reason}: ${ev.involvedName}`,
+      `${ev.message.slice(0, 160)} (${ev.count}x)`,
+      { metric: `${ev.count}x`, deepLink: links.headlamp }
+    );
   }
 
   // 5. ArgoCD & Cert-Manager
@@ -539,7 +836,7 @@ export function evaluateRules(
     }
   }
 
-  // 6. Longhorn & Scrutiny Storage
+  // 6. Longhorn, ZFS, UPS & Scrutiny Storage
   for (const vol of state.longhornVolumes) {
     const rob = vol.robustness.toLowerCase();
     if (rob === "faulted") {
@@ -580,9 +877,146 @@ export function evaluateRules(
         }
       );
     }
+
+    if (vol.sizeBytes > 0) {
+      const fullPct = (vol.actualSizeBytes / vol.sizeBytes) * 100;
+      if (fullPct >= t.longhornVolFullWarnPct) {
+        const crit = fullPct >= t.longhornVolFullCritPct;
+        addIssue(
+          `longhorn:full:${vol.name}`,
+          crit ? "critical" : "warning",
+          "storage",
+          `longhorn/${vol.pvcName || vol.name}`,
+          `Longhorn volume ${vol.pvcName || vol.name} nearly full`,
+          `Actual footprint at ${fullPct.toFixed(0)}% of provisioned size`,
+          { metric: `${fullPct.toFixed(0)}%`, deepLink: links.longhorn }
+        );
+      }
+    }
+  }
+
+  for (const disk of state.longhornNodeDisks || []) {
+    const diskId = `longhorn:disk:${disk.node}:${disk.diskName}`;
+    if (!disk.ready) {
+      addIssue(
+        diskId,
+        "critical",
+        "storage",
+        `longhorn/${disk.node}`,
+        `Longhorn disk unready on ${disk.node}`,
+        `${disk.diskPath || disk.diskName} is reporting Ready=False`,
+        { metric: "NotReady", deepLink: links.longhorn }
+      );
+    } else if (!disk.schedulable) {
+      addIssue(
+        diskId,
+        "warning",
+        "storage",
+        `longhorn/${disk.node}`,
+        `Longhorn disk unschedulable on ${disk.node}`,
+        `${disk.diskPath || disk.diskName} (${disk.availablePct.toFixed(1)}% free) cannot schedule new replicas`,
+        { metric: `${disk.availablePct.toFixed(0)}% free`, deepLink: links.longhorn }
+      );
+    } else if (disk.availablePct <= t.longhornNodeDiskMinAvailWarnPct) {
+      const crit = disk.availablePct <= t.longhornNodeDiskMinAvailCritPct;
+      addIssue(
+        diskId,
+        crit ? "critical" : "warning",
+        "storage",
+        `longhorn/${disk.node}`,
+        `Longhorn disk headroom low on ${disk.node}`,
+        `${disk.diskPath || disk.diskName} has only ${disk.availablePct.toFixed(1)}% available`,
+        { metric: `${disk.availablePct.toFixed(1)}% free`, deepLink: links.longhorn }
+      );
+    }
+  }
+
+  for (const pool of state.zfsPools || []) {
+    if (!pool.healthy) {
+      addIssue(
+        `storage:zfs:${pool.host}:${pool.pool}`,
+        "critical",
+        "storage",
+        `zfs/${pool.host}/${pool.pool}`,
+        `ZFS pool ${pool.pool} is ${pool.state} on ${pool.host}`,
+        `ZFS pool state on ${pool.host} requires immediate inspection`,
+        { metric: pool.state, deepLink: links.grafana }
+      );
+    }
+    if (pool.errors > 0) {
+      addIssue(
+        `storage:zfs:errors:${pool.host}:${pool.pool}`,
+        "warning",
+        "storage",
+        `zfs/${pool.host}/${pool.pool}`,
+        `ZFS errors on ${pool.host}:${pool.pool}`,
+        `Reported ${pool.errors} transaction/ZIL errors`,
+        { metric: `${pool.errors} errs`, deepLink: links.grafana }
+      );
+    }
+  }
+
+  for (const u of state.ups || []) {
+    if (!u.online) {
+      addIssue(
+        `system:ups:offline:${u.name}`,
+        "warning",
+        "system",
+        `ups/${u.name}`,
+        `UPS daemon ${u.name} unreachable`,
+        `${u.model} status ${u.status}`,
+        { metric: u.status }
+      );
+      continue;
+    }
+    if (u.onBattery) {
+      addIssue(
+        `system:ups:on-battery:${u.name}`,
+        "critical",
+        "system",
+        `ups/${u.name}`,
+        `UPS ${u.name} ON BATTERY`,
+        `${u.model} running on battery (${u.chargePct ?? "?"}% charge, ${u.runtimeSec ? `${Math.round(u.runtimeSec / 60)}m` : "?"} est.)`,
+        { metric: `${u.chargePct ?? "?"}% OB` }
+      );
+    }
+    if (u.lowBattery || (u.chargePct !== null && u.chargePct < t.upsBatteryWarnPct)) {
+      addIssue(
+        `system:ups:low-battery:${u.name}`,
+        "critical",
+        "system",
+        `ups/${u.name}`,
+        `UPS ${u.name} low battery`,
+        `${u.model} charge at ${u.chargePct ?? "?"}%`,
+        { metric: `${u.chargePct ?? "?"}%` }
+      );
+    }
+    if (u.replaceBattery) {
+      addIssue(
+        `system:ups:replace-battery:${u.name}`,
+        "warning",
+        "system",
+        `ups/${u.name}`,
+        `UPS ${u.name} replace battery flag`,
+        `${u.model} reported RB (Replace Battery)`,
+        { metric: "RB" }
+      );
+    }
+    if (u.loadPct !== null && u.loadPct >= t.upsLoadWarnPct) {
+      addIssue(
+        `system:ups:high-load:${u.name}`,
+        "warning",
+        "system",
+        `ups/${u.name}`,
+        `UPS ${u.name} high load`,
+        `${u.model} load at ${u.loadPct}%`,
+        { metric: `${u.loadPct}%` }
+      );
+    }
   }
 
   for (const drive of state.scrutinyDrives) {
+    if (drive.stale) continue;
     if (drive.status === "failed") {
       addIssue(
         `scrutiny:failed:${drive.wwn}`,
@@ -604,9 +1038,13 @@ export function evaluateRules(
         { metric: "WARN", deepLink: links.scrutiny }
       );
     }
+    const isNvme =
+      drive.protocol.toLowerCase().includes("nvme") ||
+      drive.deviceName.toLowerCase().includes("nvme");
+    const driveWarnC = isNvme ? t.driveNvmeTempWarnC : t.driveTempWarnC;
     if (
       drive.tempC !== null &&
-      checkSustained(`scrutiny:temp:${drive.wwn}`, drive.tempC >= t.driveTempWarnC)
+      checkSustained(`scrutiny:temp:${drive.wwn}`, drive.tempC >= driveWarnC)
     ) {
       addIssue(
         `scrutiny:temp:${drive.wwn}`,
@@ -728,6 +1166,61 @@ export function evaluateRules(
     }
   }
 
+  for (const stale of ha.staleSensors || []) {
+    if (stale.staleMinutes >= t.haStaleCoreSensorMin) {
+      addIssue(
+        `ha:stale-sensor:${stale.entityId}`,
+        "warning",
+        "homeassistant",
+        `ha/${stale.entityId}`,
+        `Frozen HA sensor: ${stale.friendlyName}`,
+        `${stale.entityId} unchanged at "${stale.state}" for ${stale.staleMinutes}m`,
+        { metric: `${stale.staleMinutes}m stale`, deepLink: links.homeassistant }
+      );
+    }
+  }
+
+  if (
+    ha.energy.batterySocPct !== null &&
+    checkSustained(
+      "ha:energy:low-soc",
+      ha.energy.batterySocPct < t.haBatterySocWarnPct
+    )
+  ) {
+    const crit = ha.energy.batterySocPct < t.haBatterySocCritPct;
+    addIssue(
+      "ha:energy:low-soc",
+      crit ? "critical" : "warning",
+      "homeassistant",
+      "ha/energy",
+      `Home battery SoC low (${ha.energy.batterySocPct}%)`,
+      `Battery state of charge dropped to ${ha.energy.batterySocPct}%`,
+      { metric: `${ha.energy.batterySocPct}% SoC`, deepLink: links.homeassistant }
+    );
+  }
+
+  if (
+    ha.energy.houseW !== null &&
+    checkSustained(
+      "ha:energy:high-load",
+      ha.energy.houseW >= t.haHouseLoadWarnW,
+      300
+    )
+  ) {
+    addIssue(
+      "ha:energy:high-load",
+      "warning",
+      "homeassistant",
+      "ha/energy",
+      `Sustained high house power draw`,
+      `House consumption sustained at ${(ha.energy.houseW / 1000).toFixed(2)} kW`,
+      {
+        metric: `${(ha.energy.houseW / 1000).toFixed(1)} kW`,
+        deepLink: links.homeassistant,
+      }
+    );
+  }
+
   const eco = state.haEcosystem;
   if (!eco.frigate.online) {
     addIssue(
@@ -740,6 +1233,41 @@ export function evaluateRules(
       { metric: "Offline", deepLink: links.frigate }
     );
   } else {
+    if (
+      eco.frigate.hasCoralDetector === false &&
+      (eco.frigate.detectorNames?.length ?? 0) > 0
+    ) {
+      addIssue(
+        "eco:frigate:coral-missing",
+        "critical",
+        "homeassistant",
+        "frigate/coral",
+        "Frigate Coral TPU detector missing",
+        `Active detectors [${eco.frigate.detectorNames?.join(", ")}] do not include Coral TPU`,
+        { metric: "No Coral", deepLink: links.frigate }
+      );
+    }
+
+    if (
+      eco.frigate.coralTempC !== undefined &&
+      eco.frigate.coralTempC !== null &&
+      checkSustained(
+        "eco:frigate:coral-temp",
+        eco.frigate.coralTempC >= t.frigateCoralTempWarnC
+      )
+    ) {
+      const crit = eco.frigate.coralTempC >= t.frigateCoralTempCritC;
+      addIssue(
+        "eco:frigate:coral-temp",
+        crit ? "critical" : "warning",
+        "homeassistant",
+        "frigate/coral",
+        `Frigate Coral TPU temperature high`,
+        `Coral PCI detector at ${eco.frigate.coralTempC.toFixed(1)}°C`,
+        { metric: `${eco.frigate.coralTempC.toFixed(1)}°C`, deepLink: links.frigate }
+      );
+    }
+
     if (
       eco.frigate.coralInferenceMs !== null &&
       checkSustained(
@@ -761,6 +1289,41 @@ export function evaluateRules(
         }
       );
     }
+
+    if (
+      eco.frigate.recordingsPct !== undefined &&
+      eco.frigate.recordingsPct !== null &&
+      eco.frigate.recordingsPct >= t.frigateRecordingsWarnPct
+    ) {
+      const crit = eco.frigate.recordingsPct >= t.frigateRecordingsCritPct;
+      addIssue(
+        "eco:frigate:recordings",
+        crit ? "critical" : "warning",
+        "storage",
+        "frigate/recordings",
+        `Frigate recordings storage high`,
+        `/media/frigate/recordings at ${eco.frigate.recordingsPct.toFixed(1)}% (${eco.frigate.recordingsFreeGiB ?? "?"} GiB free)`,
+        { metric: `${eco.frigate.recordingsPct.toFixed(0)}%`, deepLink: links.frigate }
+      );
+    }
+
+    if (
+      eco.frigate.shmPct !== undefined &&
+      eco.frigate.shmPct !== null &&
+      eco.frigate.shmPct >= t.frigateShmWarnPct
+    ) {
+      const crit = eco.frigate.shmPct >= t.frigateShmCritPct;
+      addIssue(
+        "eco:frigate:shm",
+        crit ? "critical" : "warning",
+        "homeassistant",
+        "frigate/shm",
+        `Frigate /dev/shm nearly full`,
+        `Shared memory at ${eco.frigate.shmPct.toFixed(1)}% (${eco.frigate.shmFreeMiB ?? "?"} MiB free)`,
+        { metric: `${eco.frigate.shmPct.toFixed(0)}% shm`, deepLink: links.frigate }
+      );
+    }
+
     for (const cam of eco.frigate.cameras) {
       if (cam.offline || cam.fps <= 0) {
         addIssue(
@@ -772,6 +1335,29 @@ export function evaluateRules(
           "Frigate camera stream offline or stalled",
           { metric: "0 FPS", deepLink: links.frigate }
         );
+      } else {
+        const highSkip = (cam.skippedFps ?? 0) >= t.frigateSkippedFpsWarn;
+        const skipSustained = checkSustained(
+          `eco:frigate:cam-skip:${cam.name}`,
+          highSkip
+        );
+        const unstable = (cam.stalls1h ?? 0) >= 3 || (cam.reconnects1h ?? 0) >= 5;
+        if (skipSustained || unstable) {
+          addIssue(
+            `eco:frigate:cam-quality:${cam.name}`,
+            "warning",
+            "homeassistant",
+            `frigate/${cam.name}`,
+            `Camera ${cam.name} stream degraded`,
+            `skipped=${(cam.skippedFps ?? 0).toFixed(1)} fps, stalls=${cam.stalls1h ?? 0}/1h, reconnects=${cam.reconnects1h ?? 0}/1h`,
+            {
+              metric: highSkip
+                ? `${(cam.skippedFps ?? 0).toFixed(1)} skip`
+                : `${cam.stalls1h ?? 0}st/${cam.reconnects1h ?? 0}rc`,
+              deepLink: links.frigate,
+            }
+          );
+        }
       }
     }
   }
@@ -798,6 +1384,37 @@ export function evaluateRules(
       `Bridge state: ${eco.zigbee2mqtt.bridgeState}`,
       { metric: "Offline", deepLink: links.zigbee2mqtt }
     );
+  } else {
+    if (eco.zigbee2mqtt.devicesOffline.length > 0) {
+      addIssue(
+        "eco:z2m:offline-devices",
+        "warning",
+        "homeassistant",
+        "zigbee2mqtt",
+        `${eco.zigbee2mqtt.devicesOffline.length} Zigbee device(s) offline`,
+        eco.zigbee2mqtt.devicesOffline.slice(0, 5).join(", "),
+        {
+          metric: `${eco.zigbee2mqtt.devicesOffline.length} offline`,
+          deepLink: links.zigbee2mqtt,
+        }
+      );
+    }
+    const lowLqi = eco.zigbee2mqtt.lowLqiDevices || [];
+    if (lowLqi.length > 0) {
+      const anyVeryLow = lowLqi.some((d) => d.lqi < 15);
+      addIssue(
+        "eco:z2m:low-lqi",
+        anyVeryLow ? "warning" : "info",
+        "homeassistant",
+        "zigbee2mqtt",
+        `${lowLqi.length} Zigbee device(s) weak LQI`,
+        lowLqi
+          .slice(0, 4)
+          .map((d) => `${d.name} (${d.lqi})`)
+          .join(", "),
+        { metric: `min LQI ${lowLqi[0].lqi}`, deepLink: links.zigbee2mqtt }
+      );
+    }
   }
 
   if (!eco.mariadb.online) {
@@ -831,6 +1448,34 @@ export function evaluateRules(
       `${eco.esphome.devicesOffline.length} ESPHome device(s) offline`,
       eco.esphome.devicesOffline.slice(0, 5).join(", "),
       { metric: `${eco.esphome.devicesOffline.length} offline`, deepLink: links.esphome }
+    );
+  }
+  if (eco.esphome.updatesAvailable > 0) {
+    addIssue(
+      "eco:esphome:updates",
+      "info",
+      "homeassistant",
+      "esphome",
+      `${eco.esphome.updatesAvailable} ESPHome firmware update(s)`,
+      `Devices awaiting OTA build/flash`,
+      { metric: `${eco.esphome.updatesAvailable} upd`, deepLink: links.esphome }
+    );
+  }
+  if (
+    eco.esphome.buildersTotal > 0 &&
+    eco.esphome.buildersReady < eco.esphome.buildersTotal
+  ) {
+    addIssue(
+      "eco:esphome:builders",
+      "warning",
+      "homeassistant",
+      "esphome",
+      `ESPHome builders degraded (${eco.esphome.buildersReady}/${eco.esphome.buildersTotal})`,
+      "Distributed ESPHome compiler workers not all ready",
+      {
+        metric: `${eco.esphome.buildersReady}/${eco.esphome.buildersTotal}`,
+        deepLink: links.esphome,
+      }
     );
   }
 
@@ -880,24 +1525,239 @@ export function evaluateRules(
     );
   }
 
-  if (
-    state.network.unifi.online &&
-    state.network.unifi.apsTotal > 0 &&
-    state.network.unifi.apsOnline < state.network.unifi.apsTotal
-  ) {
-    const downCount = state.network.unifi.apsTotal - state.network.unifi.apsOnline;
+  // Per-router Traefik 5xx / 4xx rules
+  for (const r of traefik.routers) {
+    const reqs = r.requests ?? 0;
+    if (
+      reqs >= t.traefikRouterMinRequests &&
+      checkSustained(
+        `net:traefik:router:5xx:${r.router}`,
+        r.error5xxPct > t.traefik5xxWarnPct
+      )
+    ) {
+      addIssue(
+        `net:traefik:router:5xx:${r.router}`,
+        "warning",
+        "network",
+        `traefik/${r.router}`,
+        `Traefik 5xx errors on ${r.router}`,
+        `${r.error5xxPct.toFixed(1)}% 5xx across ${reqs} requests in 5m`,
+        { metric: `${r.error5xxPct.toFixed(1)}% 5xx`, deepLink: links.traefik }
+      );
+    }
+    if (
+      reqs >= 30 &&
+      checkSustained(
+        `net:traefik:router:4xx:${r.router}`,
+        (r.error4xxPct ?? 0) > t.traefik4xxWarnPct
+      )
+    ) {
+      addIssue(
+        `net:traefik:router:4xx:${r.router}`,
+        "warning",
+        "network",
+        `traefik/${r.router}`,
+        `Traefik 4xx spike on ${r.router}`,
+        `${(r.error4xxPct ?? 0).toFixed(1)}% 4xx across ${reqs} requests in 5m`,
+        { metric: `${(r.error4xxPct ?? 0).toFixed(0)}% 4xx`, deepLink: links.traefik }
+      );
+    }
+  }
+
+  // CoreDNS
+  const coredns = state.network.coredns;
+  if (coredns?.online) {
+    if (coredns.panics15m > 0) {
+      addIssue(
+        "net:coredns:panics",
+        "critical",
+        "network",
+        "coredns",
+        `CoreDNS panics detected (${coredns.panics15m})`,
+        `CoreDNS recorded ${coredns.panics15m} panic(s) in the last 15m`,
+        { metric: `${coredns.panics15m} panics`, deepLink: links.grafana }
+      );
+    }
+    if (coredns.forwardBroken15m > 0 || coredns.healthFailures15m > 0) {
+      addIssue(
+        "net:coredns:health",
+        "warning",
+        "network",
+        "coredns",
+        `CoreDNS upstream/healthcheck failures`,
+        `forwardBroken=${coredns.forwardBroken15m}, healthFailures=${coredns.healthFailures15m} in 15m`,
+        {
+          metric: `${coredns.forwardBroken15m + coredns.healthFailures15m} fails`,
+          deepLink: links.grafana,
+        }
+      );
+    }
+    if (
+      checkSustained(
+        "net:coredns:servfail",
+        coredns.servfailCount5m >= 5 && coredns.servfailPct > t.corednsServfailWarnPct
+      )
+    ) {
+      addIssue(
+        "net:coredns:servfail",
+        "warning",
+        "network",
+        "coredns",
+        `CoreDNS SERVFAIL spike`,
+        `${coredns.servfailCount5m} SERVFAIL responses (${coredns.servfailPct.toFixed(1)}%) in 5m`,
+        { metric: `${coredns.servfailPct.toFixed(1)}% SERVFAIL`, deepLink: links.grafana }
+      );
+    }
+    if (
+      checkSustained("net:coredns:latency", coredns.p95Ms > t.corednsP95WarnMs)
+    ) {
+      addIssue(
+        "net:coredns:latency",
+        "warning",
+        "network",
+        "coredns",
+        `CoreDNS high p95 latency`,
+        `DNS lookup p95 at ${coredns.p95Ms.toFixed(0)} ms`,
+        { metric: `${coredns.p95Ms.toFixed(0)} ms`, deepLink: links.grafana }
+      );
+    }
+  }
+
+  // UniFi APs & Client Drop
+  const unifi = state.network.unifi;
+  if (unifi.online && unifi.apsTotal > 0 && unifi.apsOnline < unifi.apsTotal) {
+    const downCount = unifi.apsTotal - unifi.apsOnline;
     addIssue(
       "net:unifi:ap",
       "warning",
       "network",
       "unifi",
       `${downCount} UniFi AP(s) offline`,
-      `${state.network.unifi.apsOnline}/${state.network.unifi.apsTotal} access points online`,
+      `${unifi.apsOnline}/${unifi.apsTotal} access points online`,
       {
-        metric: `${state.network.unifi.apsOnline}/${state.network.unifi.apsTotal}`,
+        metric: `${unifi.apsOnline}/${unifi.apsTotal}`,
         deepLink: links.unifi,
       }
     );
+  }
+  if (unifi.online) {
+    for (const ap of unifi.aps || []) {
+      if (!ap.uplinkUp) {
+        addIssue(
+          `net:unifi:uplink:${ap.name}`,
+          "critical",
+          "network",
+          `unifi/${ap.name}`,
+          `UniFi AP ${ap.name} uplink down`,
+          `Access point ${ap.name} reporting wired uplink down`,
+          { metric: "Uplink Down", deepLink: links.unifi }
+        );
+      }
+      if (
+        ap.maxChannelUtilPct !== null &&
+        checkSustained(
+          `net:unifi:chanutil:${ap.name}`,
+          ap.maxChannelUtilPct >= t.unifiChannelUtilWarnPct
+        )
+      ) {
+        addIssue(
+          `net:unifi:chanutil:${ap.name}`,
+          "warning",
+          "network",
+          `unifi/${ap.name}`,
+          `WiFi channel congestion on ${ap.name}`,
+          `Channel utilization at ${ap.maxChannelUtilPct}% (${ap.worstBand || "radio"})`,
+          { metric: `${ap.maxChannelUtilPct}% util`, deepLink: links.unifi }
+        );
+      }
+      if (
+        ap.txRetryPct !== null &&
+        checkSustained(
+          `net:unifi:txretry:${ap.name}`,
+          ap.txRetryPct >= t.unifiTxRetryWarnPct
+        )
+      ) {
+        addIssue(
+          `net:unifi:txretry:${ap.name}`,
+          "warning",
+          "network",
+          `unifi/${ap.name}`,
+          `High WiFi TX retries on ${ap.name}`,
+          `TX retry rate at ${ap.txRetryPct.toFixed(1)}%`,
+          { metric: `${ap.txRetryPct.toFixed(0)}% retry`, deepLink: links.unifi }
+        );
+      }
+    }
+
+    if (
+      unifi.clientDropPct !== undefined &&
+      unifi.clientDropPct !== null &&
+      unifi.clientDropPct >= t.unifiClientDropWarnPct
+    ) {
+      addIssue(
+        "net:unifi:client-drop",
+        "warning",
+        "network",
+        "unifi",
+        `Sudden WiFi client drop (-${unifi.clientDropPct.toFixed(0)}%)`,
+        `Associated clients dropped sharply within 15m (now ${unifi.clientsTotal})`,
+        { metric: `-${unifi.clientDropPct.toFixed(0)}%`, deepLink: links.unifi }
+      );
+    }
+  }
+
+  // CrowdSec ban surge
+  if ((state.network.crowdsec.newBans15m ?? 0) >= t.crowdsecBanSurgeWarn15m) {
+    addIssue(
+      "net:crowdsec:surge",
+      "warning",
+      "network",
+      "crowdsec",
+      `CrowdSec ban surge (${state.network.crowdsec.newBans15m} new in 15m)`,
+      `Top scenario: ${state.network.crowdsec.topScenarios[0]?.scenario || "multiple"}`,
+      { metric: `+${state.network.crowdsec.newBans15m}/15m` }
+    );
+  }
+
+  // Synthetic probes & NetAlertX
+  for (const probe of state.network.probes || []) {
+    if (!probe.ok && probe.consecutiveFailures >= 2) {
+      addIssue(
+        `probe:down:${probe.id}`,
+        CRITICAL_PROBES.has(probe.id) ? "critical" : "warning",
+        "network",
+        `probe/${probe.id}`,
+        `Synthetic probe failed: ${probe.name}`,
+        `${probe.target} failing (${probe.detail || "unreachable"})`,
+        { metric: `${probe.consecutiveFailures} fails` }
+      );
+    }
+  }
+
+  const nax = state.network.netalertx;
+  if (nax?.metricsAvailable) {
+    if (nax.downDevices > 0) {
+      addIssue(
+        "net:netalertx:down",
+        "warning",
+        "network",
+        "netalertx",
+        `${nax.downDevices} LAN device(s) marked down`,
+        `NetAlertX reports ${nax.downDevices} down (${nax.connectedDevices} online)`,
+        { metric: `${nax.downDevices} down` }
+      );
+    }
+    if (nax.newDevices > 0) {
+      addIssue(
+        "net:netalertx:new",
+        "info",
+        "network",
+        "netalertx",
+        `${nax.newDevices} new LAN device(s) discovered`,
+        `New device(s) awaiting acknowledgment in NetAlertX`,
+        { metric: `${nax.newDevices} new` }
+      );
+    }
   }
 
   for (const podErr of state.loki.podErrors) {
@@ -930,7 +1790,155 @@ export function evaluateRules(
     }
   }
 
+  for (const be of state.loki.backupErrors || []) {
+    if (be.count15m > 0) {
+      addIssue(
+        `loki:backup:${be.namespace || "default"}/${be.source}`,
+        "warning",
+        "backups",
+        `loki/${be.namespace || "default"}/${be.source}`,
+        `Backup log errors in ${be.source}`,
+        `${be.count15m} error log(s) in 60m${be.sampleLine ? ` — ${be.sampleLine.slice(0, 110)}` : ""}`,
+        { metric: `${be.count15m} errs`, deepLink: links.grafana }
+      );
+    }
+  }
+
+  for (const de of state.loki.ddnsErrors || []) {
+    if (de.count15m > 0) {
+      addIssue(
+        `loki:ddns:${de.namespace || "website"}/${de.source}`,
+        "warning",
+        "network",
+        `loki/${de.namespace || "website"}/${de.source}`,
+        `Website DDNS log errors in ${de.source}`,
+        `${de.count15m} error log(s) in 60m${de.sampleLine ? ` — ${de.sampleLine.slice(0, 110)}` : ""}`,
+        { metric: `${de.count15m} errs`, deepLink: links.grafana }
+      );
+    }
+  }
+
   hysteresis.prune(seenHysteresisKeys);
+
+  // 9. Root-Cause Grouping (Anti-Storm)
+  const downNodes = new Set(
+    state.nodes.filter((n) => !n.ready).map((n) => n.name)
+  );
+  const podNodeMap = new Map(
+    state.pods.map((p) => [`${p.namespace}/${p.name}`, p.nodeName])
+  );
+  const volNodeMap = new Map(
+    state.longhornVolumes.map((v) => [v.name, v.nodeId || ""])
+  );
+  const driveHostMap = new Map(
+    state.scrutinyDrives.map((d) => [d.wwn, d.hostId])
+  );
+
+  const parentByNode = new Map<string, Issue>();
+  for (const issue of rawIssues) {
+    if (issue.id.startsWith("node:notready:")) {
+      parentByNode.set(issue.id.slice("node:notready:".length), issue);
+    }
+  }
+  const haParent = !ha.connected
+    ? rawIssues.find((i) => i.id === "ha:disconnected")
+    : undefined;
+
+  const resolveAffectedNode = (issue: Issue): string | undefined => {
+    if (issue.id.startsWith("node:") && !issue.id.startsWith("node:notready:")) {
+      return issue.source.startsWith("node/")
+        ? issue.source.slice("node/".length)
+        : issue.id.split(":")[2];
+    }
+    if (issue.id.startsWith("pod:") && issue.source.startsWith("pod/")) {
+      return podNodeMap.get(issue.source.slice("pod/".length));
+    }
+    if (issue.id.startsWith("volsync:sidecar:")) {
+      return podNodeMap.get(issue.id.slice("volsync:sidecar:".length));
+    }
+    if (issue.id.startsWith("k8s:event:")) {
+      const rest = issue.id.slice("k8s:event:".length);
+      const podRef = rest.slice(0, rest.lastIndexOf(":"));
+      return podNodeMap.get(podRef);
+    }
+    if (
+      issue.id.startsWith("longhorn:faulted:") ||
+      issue.id.startsWith("longhorn:degraded:") ||
+      issue.id.startsWith("longhorn:full:")
+    ) {
+      return volNodeMap.get(issue.id.split(":")[2]);
+    }
+    if (issue.id.startsWith("longhorn:disk:")) {
+      return issue.id.split(":")[2];
+    }
+    if (issue.id.startsWith("scrutiny:")) {
+      return driveHostMap.get(issue.id.split(":")[2]);
+    }
+    if (issue.id.startsWith("storage:zfs:errors:")) {
+      return issue.id.split(":")[3];
+    }
+    if (issue.id.startsWith("storage:zfs:")) {
+      return issue.id.split(":")[2];
+    }
+    if (issue.id.startsWith("loki:pod:") || issue.id.startsWith("loki:backup:")) {
+      const ref = issue.id.split(":").slice(2).join(":");
+      return podNodeMap.get(ref);
+    }
+    if (issue.id.startsWith("loki:systemd:")) {
+      return issue.id.split(":")[2].split("/")[0];
+    }
+    return undefined;
+  };
+
+  const toChild = (issue: Issue): GroupedIssueChild => ({
+    id: issue.id,
+    title: issue.title,
+    source: issue.source,
+    severity: issue.severity,
+    detail: issue.detail,
+  });
+
+  const groupedIssues: Issue[] = [];
+  for (const issue of rawIssues) {
+    if (
+      issue.id === "k8s:control-plane:quorum" ||
+      issue.id.startsWith("node:notready:") ||
+      issue.id === "ha:disconnected"
+    ) {
+      groupedIssues.push(issue);
+      continue;
+    }
+
+    const nodeName = resolveAffectedNode(issue);
+    if (nodeName && downNodes.has(nodeName)) {
+      const parent = parentByNode.get(nodeName);
+      if (parent) {
+        parent.groupedChildren = parent.groupedChildren || [];
+        parent.groupedChildren.push(toChild(issue));
+        continue;
+      }
+    }
+
+    if (
+      haParent &&
+      (issue.id.startsWith("ha:integration:") ||
+        issue.id === "ha:unavailable-entities" ||
+        issue.id.startsWith("ha:stale-sensor:"))
+    ) {
+      haParent.groupedChildren = haParent.groupedChildren || [];
+      haParent.groupedChildren.push(toChild(issue));
+      continue;
+    }
+
+    groupedIssues.push(issue);
+  }
+
+  for (const issue of groupedIssues) {
+    if (issue.groupedChildren && issue.groupedChildren.length > 0) {
+      issue.suppressedCount = issue.groupedChildren.length;
+      issue.detail = `${issue.detail} (+${issue.suppressedCount} related alert${issue.suppressedCount === 1 ? "" : "s"} grouped)`;
+    }
+  }
 
   // Merge SQLite snoozes & acknowledgements
   const snoozes = new Map(db.getActiveSnoozes(nowIso).map((s) => [s.issueId, s]));
@@ -939,7 +1947,7 @@ export function evaluateRules(
   const activeIssues: Issue[] = [];
   const snoozedIssues: Issue[] = [];
 
-  for (const issue of rawIssues) {
+  for (const issue of groupedIssues) {
     const snooze = snoozes.get(issue.id);
     const enriched: Issue = {
       ...issue,

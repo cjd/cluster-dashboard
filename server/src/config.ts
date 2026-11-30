@@ -12,25 +12,85 @@ export interface ThresholdConfig {
   nodeDiskCritPct: number;
   nodeTempWarnC: number;
   nodeTempCritC: number;
+  nodeIowaitWarnPct: number;
+  nodeIowaitCritPct: number;
+  nodeSwapWarnPct: number;
+  nodeSwapMemFloorPct: number;
+  nodeLoadPerCoreWarn: number;
+  nodeLoadPerCoreCrit: number;
+  nodeNetErrorsWarnPerMin: number;
+  nodeNetDropsWarnPerMin: number;
+  nodeRebootWarnSec: number;
+  wgHandshakeWarnSec: number;
   podRestartsWarn: number;
   podRestartWindowMin: number;
   podMemLimitWarnPct: number;
+  podCpuLimitWarnPct: number;
   podPendingWarnSec: number;
+  k8sEventWindowMin: number;
+  k8sEventWarnCount: number;
   argoOutOfSyncWarnMin: number;
   certWarnDays: number;
   certCritDays: number;
+  longhornVolFullWarnPct: number;
+  longhornVolFullCritPct: number;
+  longhornNodeDiskMinAvailWarnPct: number;
+  longhornNodeDiskMinAvailCritPct: number;
   driveTempWarnC: number;
+  driveNvmeTempWarnC: number;
+  scrutinyStaleDays: number;
   traefik5xxWarnPct: number;
+  traefik4xxWarnPct: number;
+  traefikRouterMinRequests: number;
   traefikP95WarnMs: number;
   traefikP95MinRequests: number;
+  corednsServfailWarnPct: number;
+  corednsP95WarnMs: number;
+  unifiChannelUtilWarnPct: number;
+  unifiTxRetryWarnPct: number;
+  unifiClientDropWarnPct: number;
+  crowdsecBanSurgeWarn15m: number;
   lokiPodErrorsWarn15m: number;
   lokiSystemdErrorsWarn15m: number;
   frigateCoralWarnMs: number;
   frigateCoralCritMs: number;
+  frigateCoralTempWarnC: number;
+  frigateCoralTempCritC: number;
+  frigateRecordingsWarnPct: number;
+  frigateRecordingsCritPct: number;
+  frigateShmWarnPct: number;
+  frigateShmCritPct: number;
+  frigateSkippedFpsWarn: number;
+  z2mLowLqiWarn: number;
+  haStaleCoreSensorMin: number;
   haBatteryLowPct: number;
+  haBatterySocWarnPct: number;
+  haBatterySocCritPct: number;
+  haHouseLoadWarnW: number;
   haUnavailableWarnCount: number;
+  upsBatteryWarnPct: number;
+  upsLoadWarnPct: number;
   hysteresisSec: number;
 }
+
+export type NodeThresholdOverrides = Partial<
+  Pick<
+    ThresholdConfig,
+    | "nodeCpuWarnPct"
+    | "nodeCpuCritPct"
+    | "nodeMemWarnPct"
+    | "nodeMemCritPct"
+    | "nodeDiskWarnPct"
+    | "nodeDiskCritPct"
+    | "nodeTempWarnC"
+    | "nodeTempCritC"
+    | "nodeIowaitWarnPct"
+    | "nodeIowaitCritPct"
+    | "nodeSwapWarnPct"
+    | "nodeLoadPerCoreWarn"
+    | "nodeLoadPerCoreCrit"
+  >
+>;
 
 export interface NtfyConfig {
   enabled: boolean;
@@ -55,6 +115,7 @@ export interface AppConfig {
     telegrafBucket: string;
     unifiBucket: string;
     traefikBucket: string;
+    corednsBucket: string;
   };
   loki: {
     url: string;
@@ -96,8 +157,20 @@ export interface AppConfig {
     url: string;
     bouncerKey: string;
   };
+  nut: {
+    enabled: boolean;
+    host: string;
+    port: number;
+  };
+  netalertx: {
+    url: string;
+    uiUrl: string;
+    apiToken: string;
+  };
   ntfy: NtfyConfig;
   thresholds: ThresholdConfig;
+  nodeOverrides: Record<string, NodeThresholdOverrides>;
+  cronJobMaxAgeHours: Record<string, number>;
   haIgnorePatterns: string[];
   deepLinks: DeepLinks;
 }
@@ -105,6 +178,8 @@ export interface AppConfig {
 interface RawYamlConfig {
   adminUsers?: string[];
   thresholds?: Partial<ThresholdConfig>;
+  nodeOverrides?: Record<string, NodeThresholdOverrides>;
+  cronJobMaxAgeHours?: Record<string, number>;
   haIgnorePatterns?: string[];
   deepLinks?: Partial<DeepLinks>;
   ntfy?: Partial<NtfyConfig>;
@@ -119,24 +194,74 @@ const DEFAULT_THRESHOLDS: ThresholdConfig = {
   nodeDiskCritPct: 90,
   nodeTempWarnC: 75,
   nodeTempCritC: 85,
+  nodeIowaitWarnPct: 25,
+  nodeIowaitCritPct: 45,
+  nodeSwapWarnPct: 80,
+  nodeSwapMemFloorPct: 70,
+  nodeLoadPerCoreWarn: 2.5,
+  nodeLoadPerCoreCrit: 4.0,
+  nodeNetErrorsWarnPerMin: 10,
+  nodeNetDropsWarnPerMin: 100,
+  nodeRebootWarnSec: 900,
+  wgHandshakeWarnSec: 300,
   podRestartsWarn: 3,
   podRestartWindowMin: 60,
   podMemLimitWarnPct: 85,
+  podCpuLimitWarnPct: 90,
   podPendingWarnSec: 120,
+  k8sEventWindowMin: 30,
+  k8sEventWarnCount: 3,
   argoOutOfSyncWarnMin: 15,
   certWarnDays: 30,
   certCritDays: 14,
+  longhornVolFullWarnPct: 85,
+  longhornVolFullCritPct: 95,
+  longhornNodeDiskMinAvailWarnPct: 15,
+  longhornNodeDiskMinAvailCritPct: 10,
   driveTempWarnC: 55,
+  driveNvmeTempWarnC: 70,
+  scrutinyStaleDays: 7,
   traefik5xxWarnPct: 1.0,
+  traefik4xxWarnPct: 25,
+  traefikRouterMinRequests: 15,
   traefikP95WarnMs: 2000,
   traefikP95MinRequests: 10,
+  corednsServfailWarnPct: 2.0,
+  corednsP95WarnMs: 100,
+  unifiChannelUtilWarnPct: 75,
+  unifiTxRetryWarnPct: 60,
+  unifiClientDropWarnPct: 50,
+  crowdsecBanSurgeWarn15m: 20,
   lokiPodErrorsWarn15m: 25,
   lokiSystemdErrorsWarn15m: 25,
   frigateCoralWarnMs: 30,
   frigateCoralCritMs: 50,
+  frigateCoralTempWarnC: 75,
+  frigateCoralTempCritC: 85,
+  frigateRecordingsWarnPct: 85,
+  frigateRecordingsCritPct: 93,
+  frigateShmWarnPct: 85,
+  frigateShmCritPct: 95,
+  frigateSkippedFpsWarn: 2.0,
+  z2mLowLqiWarn: 25,
+  haStaleCoreSensorMin: 15,
   haBatteryLowPct: 20,
+  haBatterySocWarnPct: 15,
+  haBatterySocCritPct: 8,
+  haHouseLoadWarnW: 7000,
   haUnavailableWarnCount: 1,
+  upsBatteryWarnPct: 50,
+  upsLoadWarnPct: 80,
   hysteresisSec: 90,
+};
+
+const DEFAULT_CRONJOB_MAX_AGE_HOURS: Record<string, number> = {
+  "backup-job": 26,
+  "unifi-dns-sync": 1,
+  renovate: 3,
+  "ghcr-proxy-gc": 192,
+  "longhorn-stale-replica-cleanup": 2,
+  trimjob: 26,
 };
 
 const DEFAULT_DEEP_LINKS: DeepLinks = {
@@ -218,6 +343,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
       telegrafBucket: env.INFLUX_TELEGRAF_BUCKET || "telegraf",
       unifiBucket: env.INFLUX_UNIFI_BUCKET || "unifi",
       traefikBucket: env.INFLUX_TRAEFIK_BUCKET || "traefik",
+      corednsBucket: env.INFLUX_COREDNS_BUCKET || "coredns",
     },
     loki: {
       url: (env.LOKI_URL || "http://loki.monitoring.svc:3100").replace(/\/$/, ""),
@@ -263,6 +389,16 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
       ).replace(/\/$/, ""),
       bouncerKey: env.CROWDSEC_BOUNCER_KEY || "",
     },
+    nut: {
+      enabled: env.NUT_ENABLED !== "false",
+      host: env.NUT_HOST || "10.0.0.10",
+      port: parseNumber(env.NUT_PORT, 3493),
+    },
+    netalertx: {
+      url: (env.NETALERTX_URL || "http://netalertx.default.svc:20212").replace(/\/$/, ""),
+      uiUrl: (env.NETALERTX_UI_URL || "http://netalertx.default.svc:20211").replace(/\/$/, ""),
+      apiToken: env.NETALERTX_API_TOKEN || "",
+    },
     ntfy: {
       enabled:
         env.NTFY_ENABLED !== undefined
@@ -286,6 +422,11 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     thresholds: {
       ...DEFAULT_THRESHOLDS,
       ...(fileCfg.thresholds || {}),
+    },
+    nodeOverrides: fileCfg.nodeOverrides || {},
+    cronJobMaxAgeHours: {
+      ...DEFAULT_CRONJOB_MAX_AGE_HOURS,
+      ...(fileCfg.cronJobMaxAgeHours || {}),
     },
     haIgnorePatterns: fileCfg.haIgnorePatterns ?? DEFAULT_HA_IGNORE_PATTERNS,
     deepLinks: {

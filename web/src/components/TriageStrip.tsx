@@ -2,8 +2,9 @@ import { useState } from "react";
 import {
   BellOff,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   ExternalLink,
-  EyeOff,
   Search,
   Wrench,
 } from "lucide-react";
@@ -19,7 +20,6 @@ interface Props {
   onQuickAction: (hint: ActionHint) => void;
   onSnooze: (issueId: string, minutes: number) => void;
   onUnsnooze: (issueId: string) => void;
-  onIgnoreHa: (pattern: string) => void;
 }
 
 export function TriageStrip({
@@ -31,11 +31,20 @@ export function TriageStrip({
   onQuickAction,
   onSnooze,
   onUnsnooze,
-  onIgnoreHa,
 }: Props) {
   const [sevFilter, setSevFilter] = useState<"all" | Severity>("all");
   const [domainFilter, setDomainFilter] = useState<"all" | Domain>("all");
   const [showSnoozed, setShowSnoozed] = useState(false);
+  const [expandedGroups, setExpandedGroups] = useState<Set<string>>(new Set());
+
+  const toggleGroup = (id: string) => {
+    setExpandedGroups((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
 
   const activeList = showSnoozed ? snoozedIssues : issues;
   const filtered = activeList.filter((i) => {
@@ -148,11 +157,52 @@ export function TriageStrip({
                   <span className="truncate font-mono text-[11px] text-slate-400">
                     {issue.source}
                   </span>
+                  {issue.groupedChildren && issue.groupedChildren.length > 0 && !kiosk && (
+                    <button
+                      onClick={() => toggleGroup(issue.id)}
+                      className="flex items-center gap-0.5 rounded bg-indigo-500/20 px-1.5 py-0.5 font-mono text-[10px] text-indigo-300 hover:bg-indigo-500/30"
+                    >
+                      +{issue.groupedChildren.length} grouped
+                      {expandedGroups.has(issue.id) ? (
+                        <ChevronUp className="h-3 w-3" />
+                      ) : (
+                        <ChevronDown className="h-3 w-3" />
+                      )}
+                    </button>
+                  )}
                 </div>
                 <div className="mt-1 text-sm font-semibold text-slate-100">
                   {issue.title}
                 </div>
                 <p className="mt-0.5 text-xs text-slate-400">{issue.detail}</p>
+                {issue.groupedChildren &&
+                  issue.groupedChildren.length > 0 &&
+                  expandedGroups.has(issue.id) && (
+                    <div className="mt-2 space-y-1 rounded border border-slate-800 bg-slate-900/80 p-2">
+                      {issue.groupedChildren.map((child) => (
+                        <div
+                          key={child.id}
+                          className="flex items-center justify-between gap-2 font-mono text-[11px]"
+                        >
+                          <span className="truncate text-slate-300">
+                            <span
+                              className={
+                                child.severity === "critical"
+                                  ? "text-rose-400"
+                                  : "text-amber-300"
+                              }
+                            >
+                              [{child.severity}]
+                            </span>{" "}
+                            {child.title}
+                          </span>
+                          <span className="shrink-0 text-[10px] text-slate-500">
+                            {child.source}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
               </div>
               <div className="shrink-0 text-right">
                 {issue.metric && (
@@ -184,16 +234,6 @@ export function TriageStrip({
                     >
                       <Wrench className="h-3 w-3" />
                       {issue.actionHint.label}
-                    </button>
-                  )}
-
-                  {isAdmin && issue.id === "ha:unavailable-entities" && (
-                    <button
-                      onClick={() => onIgnoreHa("^sensor\\.patio_.*$")}
-                      className="hidden items-center gap-1 rounded bg-slate-800 px-2 py-1 text-slate-300 hover:bg-slate-700"
-                    >
-                      <EyeOff className="h-3 w-3" />
-                      Ignore
                     </button>
                   )}
                 </div>

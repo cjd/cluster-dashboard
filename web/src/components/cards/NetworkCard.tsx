@@ -6,7 +6,14 @@ interface Props {
 }
 
 export function NetworkCard({ snapshot }: Props) {
-  const { unifi, traefik, crowdsec } = snapshot.network;
+  const { unifi, traefik, crowdsec, coredns, probes = [], netalertx } = snapshot.network;
+  const maxChanUtil = unifi.aps?.reduce<number | null>(
+    (mx, ap) =>
+      ap.maxChannelUtilPct !== null
+        ? Math.max(mx ?? 0, ap.maxChannelUtilPct)
+        : mx,
+    null
+  );
 
   return (
     <div className="flex flex-col gap-3 rounded-xl border border-slate-800 bg-slate-900/75 p-4">
@@ -38,15 +45,16 @@ export function NetworkCard({ snapshot }: Props) {
       </div>
 
       {/* Top KPI row */}
-      <div className="grid grid-cols-3 gap-2 font-mono text-xs tabular-nums">
+      <div className="grid grid-cols-2 gap-2 font-mono text-xs tabular-nums sm:grid-cols-4">
         <div className="rounded-lg bg-slate-950/80 p-2.5">
           <div className="text-[10px] text-slate-400">UniFi LAN/WAN</div>
           <div className="mt-0.5 text-sm font-bold text-slate-100">
             {unifi.online ? `${unifi.clientsTotal} clients` : "Offline"}
           </div>
           <div className="mt-0.5 text-[10px] text-slate-400">
-            AP {unifi.apsOnline}/{unifi.apsTotal} ·{" "}
-            {unifi.wanLatencyMs !== null ? `${unifi.wanLatencyMs}ms` : "—"}
+            AP {unifi.apsOnline}/{unifi.apsTotal}
+            {maxChanUtil !== null ? ` · ${maxChanUtil}% ch` : ""}
+            {unifi.wanLatencyMs !== null ? ` · ${unifi.wanLatencyMs}ms` : ""}
           </div>
         </div>
 
@@ -64,6 +72,23 @@ export function NetworkCard({ snapshot }: Props) {
         </div>
 
         <div className="rounded-lg bg-slate-950/80 p-2.5">
+          <div className="text-[10px] text-slate-400">CoreDNS</div>
+          <div className="mt-0.5 text-sm font-bold text-slate-100">
+            {coredns?.online ? `${coredns.qps} q/s` : "Offline"}
+          </div>
+          <div className="mt-0.5 text-[10px] text-slate-400">
+            p95 {coredns ? `${coredns.p95Ms}ms` : "—"} ·{" "}
+            <span
+              className={
+                (coredns?.servfailCount5m ?? 0) >= 5 ? "text-amber-400" : ""
+              }
+            >
+              {coredns?.servfailCount5m ?? 0} sf
+            </span>
+          </div>
+        </div>
+
+        <div className="rounded-lg bg-slate-950/80 p-2.5">
           <div className="flex items-center gap-1 text-[10px] text-slate-400">
             <Shield className="h-3 w-3 text-emerald-400" /> CrowdSec
           </div>
@@ -71,11 +96,48 @@ export function NetworkCard({ snapshot }: Props) {
             {crowdsec.online ? `${crowdsec.activeBans} bans` : "Offline"}
           </div>
           <div className="truncate text-[10px] text-slate-400">
-            {crowdsec.topScenarios[0]?.scenario.replace("crowdsecurity/", "") ||
-              "No active bans"}
+            {(crowdsec.newBans15m ?? 0) > 0
+              ? `+${crowdsec.newBans15m} in 15m`
+              : crowdsec.topScenarios[0]?.scenario.replace("crowdsecurity/", "") ||
+                "No active bans"}
           </div>
         </div>
       </div>
+
+      {/* Synthetic Probes & NetAlertX */}
+      {(probes.length > 0 || netalertx?.metricsAvailable) && (
+        <div className="flex flex-wrap items-center gap-1.5">
+          {probes.map((p) => (
+            <span
+              key={p.id}
+              title={`${p.target} (${p.detail || (p.ok ? "ok" : "fail")})`}
+              className={`inline-flex items-center gap-1.5 rounded border px-2 py-0.5 font-mono text-[10px] ${
+                p.ok
+                  ? "border-slate-800 bg-slate-950/80 text-slate-300"
+                  : "border-rose-500/40 bg-rose-500/15 text-rose-200"
+              }`}
+            >
+              <span
+                className={`h-1.5 w-1.5 rounded-full ${
+                  p.ok ? "bg-emerald-400" : "bg-rose-400"
+                }`}
+              />
+              {p.name.replace("Registry ", "reg:").replace("VolSync ", "")}
+              {p.latencyMs !== null && p.ok && (
+                <span className="text-slate-500">{p.latencyMs}ms</span>
+              )}
+            </span>
+          ))}
+          {netalertx?.metricsAvailable && (
+            <span className="inline-flex items-center gap-1.5 rounded border border-slate-800 bg-slate-950/80 px-2 py-0.5 font-mono text-[10px] text-slate-300">
+              LAN {netalertx.connectedDevices} up
+              {netalertx.downDevices > 0 && (
+                <span className="text-amber-300">· {netalertx.downDevices} down</span>
+              )}
+            </span>
+          )}
+        </div>
+      )}
 
       {/* Top Routers */}
       <div>

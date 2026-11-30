@@ -5,6 +5,7 @@ import type {
   HaEntityItem,
   HaIntegrationItem,
   HaRepairItem,
+  HaStaleSensorItem,
   HaSystemLogItem,
   HomeAssistantState,
 } from "@cluster-dashboard/shared";
@@ -22,8 +23,16 @@ interface HaRawState {
   entity_id: string;
   state: string;
   last_changed: string;
+  last_updated?: string;
   attributes?: Record<string, any>;
 }
+
+const CORE_ENERGY_SENSORS = [
+  "sensor.my_house_power",
+  "sensor.my_grid_active_power",
+  "sensor.my_battery_power",
+  "sensor.modbus_grid_total_active_power",
+];
 
 export class HomeAssistantCollector {
   private readonly store: DashboardStore;
@@ -387,6 +396,26 @@ export class HomeAssistantCollector {
 
     lowBatteries.sort((a, b) => a.levelPct - b.levelPct);
 
+    const nowMs = Date.now();
+    const staleSensors: HaStaleSensorItem[] = [];
+    for (const id of CORE_ENERGY_SENSORS) {
+      const st = this.statesMap.get(id);
+      if (!st || st.state === "unavailable" || st.state === "unknown") continue;
+      const updated = st.last_updated || st.last_changed;
+      const updatedMs = Date.parse(updated);
+      if (!Number.isFinite(updatedMs)) continue;
+      const staleMinutes = (nowMs - updatedMs) / 60_000;
+      if (staleMinutes >= 5) {
+        staleSensors.push({
+          entityId: st.entity_id,
+          friendlyName: String(st.attributes?.friendly_name || st.entity_id),
+          state: st.state,
+          lastUpdated: updated,
+          staleMinutes: Math.round(staleMinutes),
+        });
+      }
+    }
+
     const lights1 = this.numState(["sensor.lights_1_power"]);
     const lights2 = this.numState(["sensor.lights_2_power"]);
     const pp1 = this.numState(["sensor.powerpoints_1_power"]);
@@ -428,6 +457,7 @@ export class HomeAssistantCollector {
       totalEntities,
       onlineEntities,
       unavailableEntities,
+      staleSensors,
       integrations: this.integrations,
       failedIntegrations,
       repairs: this.repairs,

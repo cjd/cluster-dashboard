@@ -5,14 +5,18 @@ import type {
   HomeAssistantState,
   K8sEventItem,
   LokiErrorSummary,
+  LonghornNodeDiskSummary,
   LonghornVolumeSummary,
   LogLine,
   NetworkState,
   NodeSparkPoint,
   NodeSummary,
   PodSummary,
+  PvcSummary,
   ScrutinyDriveSummary,
+  UpsSummary,
   WorkloadSummary,
+  ZfsPoolSummary,
 } from "@cluster-dashboard/shared";
 import type { DashboardStore } from "../store.js";
 
@@ -61,9 +65,13 @@ export class MockClusterSimulator {
       dnsNames: ["*.example.com", "*.int.example.com"],
     },
   ];
+  private pvcs: PvcSummary[];
   private longhornVolumes: LonghornVolumeSummary[];
+  private longhornNodeDisks: LonghornNodeDiskSummary[];
   private scrutinyDrives: ScrutinyDriveSummary[];
   private backups: BackupSummary[];
+  private zfsPools: ZfsPoolSummary[];
+  private ups: UpsSummary[];
   private homeAssistant: HomeAssistantState;
   private haEcosystem: HaEcosystemState;
   private network: NetworkState;
@@ -80,6 +88,7 @@ export class MockClusterSimulator {
       ["ha-ecosystem", "homeassistant"],
       ["scrutiny", "storage"],
       ["crowdsec", "network"],
+      ["probes", "network"],
     ] as const) {
       this.store.registerCollector(name, domain);
       this.store.recordCollectorResult(name, domain, true, 18);
@@ -95,7 +104,9 @@ export class MockClusterSimulator {
         unschedulable: false,
         conditions: [{ type: "Ready", status: "True" }],
         podCount: 24,
+        cpuCores: 4,
         cpuPct: 31.4,
+        iowaitPct: 2.4,
         memPct: 58.2,
         memUsedGiB: 18.6,
         memTotalGiB: 32,
@@ -121,7 +132,9 @@ export class MockClusterSimulator {
         unschedulable: false,
         conditions: [{ type: "Ready", status: "True" }],
         podCount: 19,
+        cpuCores: 4,
         cpuPct: 26.8,
+        iowaitPct: 4.1,
         memPct: 64.5,
         memUsedGiB: 20.6,
         memTotalGiB: 32,
@@ -147,7 +160,9 @@ export class MockClusterSimulator {
         unschedulable: false,
         conditions: [{ type: "Ready", status: "True" }],
         podCount: 22,
+        cpuCores: 4,
         cpuPct: 29.2,
+        iowaitPct: 3.2,
         memPct: 61.0,
         memUsedGiB: 19.5,
         memTotalGiB: 32,
@@ -173,7 +188,9 @@ export class MockClusterSimulator {
         unschedulable: false,
         conditions: [{ type: "Ready", status: "True" }],
         podCount: 18,
+        cpuCores: 4,
         cpuPct: 44.6,
+        iowaitPct: 1.8,
         memPct: 79.2,
         memUsedGiB: 25.3,
         memTotalGiB: 32,
@@ -199,7 +216,9 @@ export class MockClusterSimulator {
         unschedulable: false,
         conditions: [{ type: "Ready", status: "True" }],
         podCount: 6,
+        cpuCores: 4,
         cpuPct: 14.5,
+        iowaitPct: 0.2,
         memPct: 42.0,
         memUsedGiB: 6.7,
         memTotalGiB: 16,
@@ -212,6 +231,7 @@ export class MockClusterSimulator {
         load5: 0.39,
         netRxMbps: 5.2,
         netTxMbps: 4.8,
+        wgLastHandshakeAgeSec: 18,
         uptimeSec: 940_200,
         kubeletVersion: "v1.31.4+k3s1",
         history: makeSpark(14, 42, 58.4),
@@ -225,7 +245,9 @@ export class MockClusterSimulator {
         unschedulable: false,
         conditions: [{ type: "Ready", status: "True" }],
         podCount: 5,
+        cpuCores: 16,
         cpuPct: 18.3,
+        iowaitPct: 0.1,
         memPct: 47.4,
         memUsedGiB: 3.8,
         memTotalGiB: 8,
@@ -238,6 +260,7 @@ export class MockClusterSimulator {
         load5: 0.34,
         netRxMbps: 8.7,
         netTxMbps: 7.4,
+        wgLastHandshakeAgeSec: 22,
         uptimeSec: 2_310_000,
         kubeletVersion: "v1.31.4+k3s1",
         history: makeSpark(18, 47, null),
@@ -446,6 +469,25 @@ export class MockClusterSimulator {
       },
     ];
 
+    this.pvcs = [
+      {
+        namespace: "default",
+        name: "ha-mariadb-12-pvc",
+        phase: "Bound",
+        storageClass: "longhorn",
+        capacity: "30Gi",
+        createdAt: new Date(Date.now() - 86_400_000 * 16).toISOString(),
+      },
+      {
+        namespace: "monitoring",
+        name: "influxdb-pvc",
+        phase: "Bound",
+        storageClass: "longhorn",
+        capacity: "40Gi",
+        createdAt: new Date(Date.now() - 86_400_000 * 9).toISOString(),
+      },
+    ];
+
     this.longhornVolumes = [
       {
         name: "pvc-ha-mariadb-12",
@@ -485,6 +527,59 @@ export class MockClusterSimulator {
         replicasHealthy: 2,
         replicasTotal: 3,
         nodeId: "node1",
+      },
+    ];
+
+    this.longhornNodeDisks = [
+      {
+        node: "node3",
+        diskName: "default-disk",
+        diskPath: "/k8s/longhorn",
+        ready: true,
+        schedulable: true,
+        availableBytes: 248 * 1024 ** 3,
+        maximumBytes: 489 * 1024 ** 3,
+        scheduledBytes: 183 * 1024 ** 3,
+        availablePct: 50.7,
+      },
+      {
+        node: "node2",
+        diskName: "default-disk",
+        diskPath: "/k8s/longhorn",
+        ready: true,
+        schedulable: true,
+        availableBytes: 307 * 1024 ** 3,
+        maximumBytes: 936 * 1024 ** 3,
+        scheduledBytes: 388 * 1024 ** 3,
+        availablePct: 32.8,
+      },
+    ];
+
+    this.zfsPools = [
+      {
+        host: "node1",
+        pool: "tank",
+        state: "ONLINE",
+        healthy: true,
+        arcHitPct: 95.4,
+        arcSizeBytes: 3.4 * 1024 ** 3,
+        errors: 0,
+      },
+    ];
+
+    this.ups = [
+      {
+        name: "cyberpower",
+        model: "Value2200E",
+        online: true,
+        status: "OL",
+        onBattery: false,
+        lowBattery: false,
+        replaceBattery: false,
+        chargePct: 100,
+        loadPct: 10,
+        runtimeSec: 3280,
+        inputVoltage: 243,
       },
     ];
 
@@ -611,6 +706,7 @@ export class MockClusterSimulator {
           ignored: true,
         },
       ],
+      staleSensors: [],
       integrations: [
         { entryId: "cfg-esphome", domain: "esphome", title: "ESPHome", state: "loaded" },
         { entryId: "cfg-mqtt", domain: "mqtt", title: "Mosquitto MQTT", state: "loaded" },
@@ -670,13 +766,20 @@ export class MockClusterSimulator {
       frigate: {
         online: true,
         coralInferenceMs: 11.4,
+        coralTempC: 64.5,
+        hasCoralDetector: true,
+        detectorNames: ["coral_pci"],
+        recordingsPct: 79.3,
+        recordingsFreeGiB: 102.4,
+        shmPct: 61.8,
+        shmFreeMiB: 1172,
         memPct: 88.7,
         memUsedMiB: 13620,
         memLimitMiB: 15360,
         cameras: [
-          { name: "front_door", fps: 15.0, detectionFps: 5.0, processFps: 5.0, capturePid: 112, offline: false },
-          { name: "driveway", fps: 15.0, detectionFps: 5.0, processFps: 5.0, capturePid: 118, offline: false },
-          { name: "backyard", fps: 14.9, detectionFps: 4.8, processFps: 4.8, capturePid: 124, offline: false },
+          { name: "front_door", fps: 15.0, detectionFps: 5.0, processFps: 5.0, skippedFps: 0.0, reconnects1h: 0, stalls1h: 0, connectionQuality: "excellent", capturePid: 112, offline: false },
+          { name: "driveway", fps: 15.0, detectionFps: 5.0, processFps: 5.0, skippedFps: 0.0, reconnects1h: 0, stalls1h: 0, connectionQuality: "excellent", capturePid: 118, offline: false },
+          { name: "backyard", fps: 14.9, detectionFps: 4.8, processFps: 4.8, skippedFps: 0.1, reconnects1h: 0, stalls1h: 0, connectionQuality: "good", capturePid: 124, offline: false },
         ],
       },
       esphome: {
@@ -693,6 +796,7 @@ export class MockClusterSimulator {
         bridgeState: "online",
         devicesTotal: 34,
         devicesOffline: [],
+        lowLqiDevices: [{ name: "Side Door", lqi: 18 }],
       },
       mqtt: {
         online: true,
@@ -719,6 +823,12 @@ export class MockClusterSimulator {
         wanRxMbps: 84.2,
         wanTxMbps: 22.6,
         wanLatencyMs: 9.4,
+        aps: [
+          { name: "OfficeAP", clients: 44, uplinkUp: true, maxChannelUtilPct: 18, txRetryPct: 25.2, worstBand: "2.4" },
+          { name: "GarageAP", clients: 31, uplinkUp: true, maxChannelUtilPct: 18, txRetryPct: 30.5, worstBand: "2.4" },
+          { name: "HallwayAP", clients: 17, uplinkUp: true, maxChannelUtilPct: 28, txRetryPct: 52.1, worstBand: "2.4" },
+        ],
+        clientDropPct: 2.0,
       },
       traefik: {
         online: true,
@@ -726,15 +836,16 @@ export class MockClusterSimulator {
         error5xxPct: 0.08,
         p95Ms: 42,
         routers: [
-          { router: "homeassistant", rps: 8.2, error5xxPct: 0.0, p95Ms: 18 },
-          { router: "frigate", rps: 5.4, error5xxPct: 0.0, p95Ms: 36 },
-          { router: "immich-server", rps: 4.1, error5xxPct: 0.0, p95Ms: 54 },
-          { router: "grafana", rps: 2.3, error5xxPct: 0.0, p95Ms: 28 },
+          { router: "homeassistant", requests: 2460, rps: 8.2, error4xxPct: 0.1, error5xxPct: 0.0, p95Ms: 18 },
+          { router: "frigate", requests: 1620, rps: 5.4, error4xxPct: 0.0, error5xxPct: 0.0, p95Ms: 36 },
+          { router: "immich-server", requests: 1230, rps: 4.1, error4xxPct: 0.2, error5xxPct: 0.0, p95Ms: 54 },
+          { router: "grafana", requests: 690, rps: 2.3, error4xxPct: 0.0, error5xxPct: 0.0, p95Ms: 28 },
         ],
       },
       crowdsec: {
         online: true,
         activeBans: 14,
+        newBans15m: 2,
         topScenarios: [
           { scenario: "crowdsecurity/http-probing", count: 8 },
           { scenario: "crowdsecurity/http-bad-user-agent", count: 4 },
@@ -750,6 +861,32 @@ export class MockClusterSimulator {
             duration: "3h42m",
           },
         ],
+      },
+      coredns: {
+        online: true,
+        qps: 42.5,
+        servfailCount5m: 1,
+        servfailPct: 0.01,
+        nxdomainPct: 18.2,
+        p95Ms: 3.8,
+        panics15m: 0,
+        forwardBroken15m: 0,
+        healthFailures15m: 0,
+      },
+      probes: [
+        { id: "dex", name: "Dex OIDC", target: "http://dex.default.svc:5558/healthz", kind: "http", ok: true, latencyMs: 6, statusCode: 200, checkedAt: new Date().toISOString(), consecutiveFailures: 0 },
+        { id: "traefik-sso", name: "Traefik SSO", target: "http://traefik-sso.default.svc:4181/", kind: "http", ok: true, latencyMs: 8, statusCode: 307, checkedAt: new Date().toISOString(), consecutiveFailures: 0 },
+        { id: "ghcr-proxy-docker", name: "Registry Docker", target: "http://10.0.0.10:5000/v2/", kind: "http", ok: true, latencyMs: 4, statusCode: 200, checkedAt: new Date().toISOString(), consecutiveFailures: 0 },
+        { id: "nas-ssh", name: "VolSync NAS SSH", target: "nas.default.svc:12000", kind: "tcp", ok: true, latencyMs: 3, checkedAt: new Date().toISOString(), consecutiveFailures: 0 },
+        { id: "qbittorrent-privoxy", name: "qBit VPN Privoxy", target: "qbittorrent.default.svc:8118", kind: "tcp", ok: true, latencyMs: 5, checkedAt: new Date().toISOString(), consecutiveFailures: 0 },
+      ],
+      netalertx: {
+        online: true,
+        metricsAvailable: false,
+        connectedDevices: 0,
+        offlineDevices: 0,
+        downDevices: 0,
+        newDevices: 0,
       },
     };
 
@@ -851,12 +988,16 @@ export class MockClusterSimulator {
       events: this.events,
       argoApps: this.argoApps,
       certs: this.certs,
+      pvcs: this.pvcs,
       longhornVolumes: this.longhornVolumes,
+      longhornNodeDisks: this.longhornNodeDisks,
       longhornCapacityPct: 42.6,
       longhornUsedBytes: 184 * 1024 ** 3,
       longhornTotalBytes: 432 * 1024 ** 3,
       scrutinyDrives: this.scrutinyDrives,
       backups: this.backups,
+      zfsPools: this.zfsPools,
+      ups: this.ups,
       homeAssistant: this.homeAssistant,
       haEcosystem: this.haEcosystem,
       network: this.network,

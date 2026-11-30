@@ -15,6 +15,7 @@ import { HomeAssistantCollector } from "./collectors/homeassistant.js";
 import { HaEcosystemCollector } from "./collectors/ha-ecosystem.js";
 import { StorageCollector } from "./collectors/storage.js";
 import { SecurityCollector } from "./collectors/security.js";
+import { ProbesCollector } from "./collectors/probes.js";
 import { MockClusterSimulator } from "./mock/mockData.js";
 import { registerActionRoutes } from "./actions/index.js";
 
@@ -46,6 +47,7 @@ export async function createApp(opts?: {
   let ecoCollector: HaEcosystemCollector | null = null;
   let storageCollector: StorageCollector | null = null;
   let securityCollector: SecurityCollector | null = null;
+  let probesCollector: ProbesCollector | null = null;
   let unwatchConfig = () => {};
 
   if (!opts?.disableCollectors) {
@@ -65,6 +67,7 @@ export async function createApp(opts?: {
       ecoCollector = new HaEcosystemCollector(store, getConfig);
       storageCollector = new StorageCollector(store, getConfig);
       securityCollector = new SecurityCollector(store, getConfig);
+      probesCollector = new ProbesCollector(store, getConfig);
 
       k8sCollector.start();
       influxCollector.start();
@@ -73,6 +76,7 @@ export async function createApp(opts?: {
       ecoCollector.start();
       storageCollector.start();
       securityCollector.start();
+      probesCollector.start();
     }
   }
 
@@ -89,6 +93,7 @@ export async function createApp(opts?: {
       ecoCollector?.poll(),
       storageCollector?.poll(),
       securityCollector?.poll(),
+      probesCollector?.poll(),
     ]);
   };
 
@@ -291,6 +296,7 @@ export async function createApp(opts?: {
     ecoCollector?.stop();
     storageCollector?.stop();
     securityCollector?.stop();
+    probesCollector?.stop();
     await app.close();
     db.close();
   };

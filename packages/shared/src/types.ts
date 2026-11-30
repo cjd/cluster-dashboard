@@ -48,6 +48,14 @@ export interface ActionHint {
   dangerous?: boolean;
 }
 
+export interface GroupedIssueChild {
+  id: string;
+  title: string;
+  source: string;
+  severity: Severity;
+  detail?: string;
+}
+
 export interface Issue {
   id: string;
   severity: Severity;
@@ -62,6 +70,8 @@ export interface Issue {
   snoozedUntil?: string;
   acknowledged?: boolean;
   actionHint?: ActionHint;
+  groupedChildren?: GroupedIssueChild[];
+  suppressedCount?: number;
 }
 
 export interface NodeSparkPoint {
@@ -87,11 +97,15 @@ export interface NodeSummary {
   unschedulable: boolean;
   conditions: NodeConditionSummary[];
   podCount: number;
+  cpuCores?: number;
   cpuPct: number;
+  iowaitPct?: number;
   memPct: number;
   memUsedGiB: number;
   memTotalGiB: number;
   swapPct: number;
+  swapUsedGiB?: number;
+  swapTotalGiB?: number;
   diskPct: number;
   diskUsedGiB: number;
   diskTotalGiB: number;
@@ -100,6 +114,9 @@ export interface NodeSummary {
   load5: number;
   netRxMbps: number;
   netTxMbps: number;
+  netDropsPerMin?: number;
+  netErrorsPerMin?: number;
+  wgLastHandshakeAgeSec?: number | null;
   uptimeSec: number | null;
   kubeletVersion?: string;
   history: NodeSparkPoint[];
@@ -190,6 +207,15 @@ export interface CertSummary {
   dnsNames: string[];
 }
 
+export interface PvcSummary {
+  namespace: string;
+  name: string;
+  phase: string;
+  storageClass?: string;
+  capacity?: string;
+  createdAt: string | null;
+}
+
 export interface LonghornVolumeSummary {
   name: string;
   namespace: string;
@@ -205,6 +231,42 @@ export interface LonghornVolumeSummary {
   rebuildProgress?: number;
 }
 
+export interface LonghornNodeDiskSummary {
+  node: string;
+  diskName: string;
+  diskPath: string;
+  ready: boolean;
+  schedulable: boolean;
+  availableBytes: number;
+  maximumBytes: number;
+  scheduledBytes: number;
+  availablePct: number;
+}
+
+export interface ZfsPoolSummary {
+  host: string;
+  pool: string;
+  state: string;
+  healthy: boolean;
+  arcHitPct: number | null;
+  arcSizeBytes: number | null;
+  errors: number;
+}
+
+export interface UpsSummary {
+  name: string;
+  model: string;
+  online: boolean;
+  status: string;
+  onBattery: boolean;
+  lowBattery: boolean;
+  replaceBattery: boolean;
+  chargePct: number | null;
+  loadPct: number | null;
+  runtimeSec: number | null;
+  inputVoltage: number | null;
+}
+
 export interface ScrutinyDriveSummary {
   wwn: string;
   hostId: string;
@@ -218,6 +280,8 @@ export interface ScrutinyDriveSummary {
   smartStatus: string;
   powerOnHours: number | null;
   updatedAt: string | null;
+  archived?: boolean;
+  stale?: boolean;
 }
 
 export interface BackupSummary {
@@ -288,12 +352,21 @@ export interface HaEnergyTelemetry {
   updatedAt: string | null;
 }
 
+export interface HaStaleSensorItem {
+  entityId: string;
+  friendlyName: string;
+  state: string;
+  lastUpdated: string;
+  staleMinutes: number;
+}
+
 export interface HomeAssistantState {
   connected: boolean;
   version: string | null;
   totalEntities: number;
   onlineEntities: number;
   unavailableEntities: HaEntityItem[];
+  staleSensors?: HaStaleSensorItem[];
   integrations: HaIntegrationItem[];
   failedIntegrations: HaIntegrationItem[];
   repairs: HaRepairItem[];
@@ -307,6 +380,10 @@ export interface FrigateCameraStatus {
   fps: number;
   detectionFps: number;
   processFps: number;
+  skippedFps?: number;
+  reconnects1h?: number;
+  stalls1h?: number;
+  connectionQuality?: string;
   capturePid: number | null;
   offline: boolean;
 }
@@ -315,6 +392,13 @@ export interface HaEcosystemState {
   frigate: {
     online: boolean;
     coralInferenceMs: number | null;
+    coralTempC?: number | null;
+    hasCoralDetector?: boolean;
+    detectorNames?: string[];
+    recordingsPct?: number | null;
+    recordingsFreeGiB?: number | null;
+    shmPct?: number | null;
+    shmFreeMiB?: number | null;
     memPct: number | null;
     memUsedMiB: number | null;
     memLimitMiB: number | null;
@@ -334,6 +418,7 @@ export interface HaEcosystemState {
     bridgeState: string;
     devicesTotal: number;
     devicesOffline: string[];
+    lowLqiDevices?: Array<{ name: string; lqi: number }>;
   };
   mqtt: {
     online: boolean;
@@ -353,6 +438,7 @@ export interface TraefikRouterStat {
   router: string;
   requests?: number;
   rps: number;
+  error4xxPct?: number;
   error5xxPct: number;
   p95Ms: number;
 }
@@ -366,6 +452,49 @@ export interface CrowdSecDecision {
   duration: string;
 }
 
+export interface UnifiApStat {
+  name: string;
+  clients: number;
+  uplinkUp: boolean;
+  maxChannelUtilPct: number | null;
+  txRetryPct: number | null;
+  worstBand?: string;
+}
+
+export interface CoreDnsState {
+  online: boolean;
+  qps: number;
+  servfailCount5m: number;
+  servfailPct: number;
+  nxdomainPct: number;
+  p95Ms: number;
+  panics15m: number;
+  forwardBroken15m: number;
+  healthFailures15m: number;
+}
+
+export interface SyntheticProbeSummary {
+  id: string;
+  name: string;
+  target: string;
+  kind: "http" | "tcp";
+  ok: boolean;
+  latencyMs: number | null;
+  statusCode?: number | null;
+  detail?: string;
+  checkedAt: string;
+  consecutiveFailures: number;
+}
+
+export interface NetAlertXState {
+  online: boolean;
+  metricsAvailable: boolean;
+  connectedDevices: number;
+  offlineDevices: number;
+  downDevices: number;
+  newDevices: number;
+}
+
 export interface NetworkState {
   unifi: {
     online: boolean;
@@ -377,6 +506,8 @@ export interface NetworkState {
     wanRxMbps: number;
     wanTxMbps: number;
     wanLatencyMs: number | null;
+    aps?: UnifiApStat[];
+    clientDropPct?: number | null;
   };
   traefik: {
     online: boolean;
@@ -389,9 +520,13 @@ export interface NetworkState {
   crowdsec: {
     online: boolean;
     activeBans: number;
+    newBans15m?: number;
     topScenarios: { scenario: string; count: number }[];
     recentDecisions: CrowdSecDecision[];
   };
+  coredns?: CoreDnsState;
+  probes?: SyntheticProbeSummary[];
+  netalertx?: NetAlertXState;
 }
 
 export interface LokiErrorBucket {
@@ -408,6 +543,8 @@ export interface LokiErrorSummary {
   totalErrors15m: number;
   podErrors: LokiErrorBucket[];
   systemdErrors: LokiErrorBucket[];
+  backupErrors?: LokiErrorBucket[];
+  ddnsErrors?: LokiErrorBucket[];
 }
 
 export interface LiveEventItem {
@@ -456,15 +593,19 @@ export interface DashboardSnapshot {
     events: K8sEventItem[];
     argoApps: ArgoAppSummary[];
     certs: CertSummary[];
+    pvcs?: PvcSummary[];
   };
   storage: {
     longhornVolumes: LonghornVolumeSummary[];
+    longhornNodeDisks?: LonghornNodeDiskSummary[];
     longhornCapacityPct: number | null;
     longhornUsedBytes: number;
     longhornTotalBytes: number;
     scrutinyDrives: ScrutinyDriveSummary[];
     backups: BackupSummary[];
+    zfsPools?: ZfsPoolSummary[];
   };
+  ups?: UpsSummary[];
   homeAssistant: HomeAssistantState;
   haEcosystem: HaEcosystemState;
   network: NetworkState;

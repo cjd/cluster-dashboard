@@ -5,11 +5,13 @@ import type {
   CertSummary,
   CronJobSummary,
   K8sEventItem,
+  LonghornNodeDiskSummary,
   LonghornVolumeSummary,
   NodeConditionSummary,
   NodeSummary,
   PodContainerSummary,
   PodSummary,
+  PvcSummary,
   WorkloadSummary,
 } from "@cluster-dashboard/shared";
 import type { DashboardStore } from "../store.js";
@@ -171,6 +173,7 @@ export class KubernetesCollector {
         dsList,
         cjList,
         jobList,
+        pvcList,
         eventList,
         nodeMetricsRes,
         podMetricsRes,
@@ -185,6 +188,9 @@ export class KubernetesCollector {
         this.appsApi.listDaemonSetForAllNamespaces(),
         this.batchApi.listCronJobForAllNamespaces(),
         this.batchApi.listJobForAllNamespaces(),
+        this.coreApi
+          .listPersistentVolumeClaimForAllNamespaces()
+          .catch(() => ({ items: [] })),
         this.coreApi.listEventForAllNamespaces({ fieldSelector: "type=Warning" }),
         this.metricsApi.getNodeMetrics().catch(() => null),
         this.metricsApi.getPodMetrics().catch(() => null),
@@ -381,6 +387,10 @@ export class KubernetesCollector {
           })
         );
         const readyCond = conditions.find((c) => c.type === "Ready");
+        const cpuCores = Math.max(
+          1,
+          Math.round(parseCpuToMillicores(node.status?.capacity?.cpu) / 1000)
+        );
         const allocCpu = parseCpuToMillicores(node.status?.allocatable?.cpu);
         const allocMemGiB =
           parseMemoryToMiB(node.status?.allocatable?.memory) / 1024;
@@ -404,6 +414,7 @@ export class KubernetesCollector {
           unschedulable: Boolean(node.spec?.unschedulable),
           conditions,
           podCount: podCountByNode.get(name) || 0,
+          cpuCores,
           cpuPct: Number(cpuPct.toFixed(1)),
           memPct: Number(memPct.toFixed(1)),
           memUsedGiB: Number(memUsedGiB.toFixed(2)),
@@ -541,6 +552,17 @@ export class KubernetesCollector {
         .sort((a, b) => b.lastSeen.localeCompare(a.lastSeen))
         .slice(0, 60);
 
+      const pvcs: PvcSummary[] = (pvcList.items || []).map((pvc) => ({
+        namespace: pvc.metadata?.namespace || "default",
+        name: pvc.metadata?.name || "unknown",
+        phase: pvc.status?.phase || "Unknown",
+        storageClass: pvc.spec?.storageClassName,
+        capacity:
+          pvc.status?.capacity?.storage ||
+          pvc.spec?.resources?.requests?.storage,
+        createdAt: toIso(pvc.metadata?.creationTimestamp),
+      }));
+
       this.store.setKubernetesState({
         nodes,
         pods,
@@ -549,18 +571,25 @@ export class KubernetesCollector {
         events,
         argoApps,
         certs,
+        pvcs,
         longhornVolumes: longhornData.volumes,
+        longhornNodeDisks: longhornData.nodeDisks,
         volsyncBackups,
       });
 
       if (longhornData.totalBytes > 0) {
         this.store.setStorageState({
           longhornVolumes: longhornData.volumes,
+          longhornNodeDisks: longhornData.nodeDisks,
           longhornCapacityPct: Number(
             ((longhornData.usedBytes / longhornData.totalBytes) * 100).toFixed(1)
           ),
           longhornUsedBytes: longhornData.usedBytes,
           longhornTotalBytes: longhornData.totalBytes,
+        });
+      } else if (longhornData.nodeDisks.length > 0) {
+        this.store.setStorageState({
+          longhornNodeDisks: longhornData.nodeDisks,
         });
       }
 
@@ -648,6 +677,7 @@ export class KubernetesCollector {
 
   private async fetchLonghornData(): Promise<{
     volumes: LonghornVolumeSummary[];
+    nodeDisks: LonghornNodeDiskSummary[];
     usedBytes: number;
     totalBytes: number;
   }> {
@@ -708,23 +738,44 @@ export class KubernetesCollector {
         };
       });
 
+      const nodeDisks: LonghornNodeDiskSummary[] = [];
       let usedBytes = 0;
       let totalBytes = 0;
       for (const ln of nodesRes?.items || []) {
+        const nodeName = ln.metadata?.name || "unknown";
         const disks = ln.status?.diskStatus || {};
-        for (const d of Object.values(disks) as any[]) {
+        for (const [diskKey, d] of Object.entries(disks) as Array<[string, any]>) {
           const max = Number(d?.storageMaximum || 0);
           const avail = Number(d?.storageAvailable || 0);
+          const scheduled = Number(d?.storageScheduled || 0);
+          const conditions = (d?.conditions || []) as Array<{
+            type?: string;
+            status?: string;
+          }>;
+          const readyCond = conditions.find((c) => c.type === "Ready");
+          const schedCond = conditions.find((c) => c.type === "Schedulable");
           if (max > 0) {
             totalBytes += max;
             usedBytes += Math.max(0, max - avail);
           }
+          nodeDisks.push({
+            node: nodeName,
+            diskName: d?.diskName || diskKey,
+            diskPath: d?.diskPath || ln.spec?.disks?.[diskKey]?.path || "",
+            ready: readyCond ? readyCond.status === "True" : true,
+            schedulable: schedCond ? schedCond.status === "True" : true,
+            availableBytes: avail,
+            maximumBytes: max,
+            scheduledBytes: scheduled,
+            availablePct:
+              max > 0 ? Number(((avail / max) * 100).toFixed(1)) : 100,
+          });
         }
       }
 
-      return { volumes, usedBytes, totalBytes };
+      return { volumes, nodeDisks, usedBytes, totalBytes };
     } catch {
-      return { volumes: [], usedBytes: 0, totalBytes: 0 };
+      return { volumes: [], nodeDisks: [], usedBytes: 0, totalBytes: 0 };
     }
   }
 }

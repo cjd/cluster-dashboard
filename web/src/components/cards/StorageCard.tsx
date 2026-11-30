@@ -1,6 +1,6 @@
-import { ExternalLink, HardDrive, ShieldCheck } from "lucide-react";
+import { Battery, ExternalLink, HardDrive, ShieldCheck } from "lucide-react";
 import type { DashboardSnapshot } from "@cluster-dashboard/shared";
-import { formatBytes, pctBarColor } from "../../utils/format";
+import { formatBytes, formatUptime, pctBarColor } from "../../utils/format";
 
 interface Props {
   snapshot: DashboardSnapshot;
@@ -10,12 +10,18 @@ interface Props {
 export function StorageCard({ snapshot, onSelectVolume }: Props) {
   const {
     longhornVolumes,
+    longhornNodeDisks = [],
     longhornCapacityPct,
     longhornUsedBytes,
     longhornTotalBytes,
     scrutinyDrives,
     backups,
+    zfsPools = [],
   } = snapshot.storage;
+  const upsList = snapshot.ups || [];
+  const lowHeadroomDisks = longhornNodeDisks.filter(
+    (d) => !d.ready || !d.schedulable || d.availablePct <= 15
+  );
 
   const sortedVolumes = [...longhornVolumes].sort((a, b) => {
     const score = (r: string) =>
@@ -81,7 +87,50 @@ export function StorageCard({ snapshot, onSelectVolume }: Props) {
             {degradedVols} degraded/faulted
           </span>
         </div>
+        {lowHeadroomDisks.length > 0 && (
+          <div className="mt-1.5 flex flex-wrap gap-1.5 font-mono text-[10px]">
+            {lowHeadroomDisks.map((d) => (
+              <span
+                key={`${d.node}:${d.diskName}`}
+                className={`rounded px-1.5 py-0.5 ${
+                  !d.ready || d.availablePct <= 10
+                    ? "bg-rose-500/20 text-rose-300"
+                    : "bg-amber-500/20 text-amber-300"
+                }`}
+              >
+                {d.node}: {d.availablePct.toFixed(0)}% free
+              </span>
+            ))}
+          </div>
+        )}
       </div>
+
+      {/* ZFS Pools */}
+      {zfsPools.length > 0 && (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-slate-950/70 px-3 py-2 font-mono text-xs">
+          {zfsPools.map((z) => (
+            <div key={`${z.host}:${z.pool}`} className="flex w-full items-center justify-between">
+              <span className="text-slate-300">
+                ZFS <strong className="text-slate-100">{z.host}:{z.pool}</strong>
+              </span>
+              <div className="flex items-center gap-2 text-[11px]">
+                {z.arcHitPct !== null && (
+                  <span className="text-slate-400">ARC {z.arcHitPct}%</span>
+                )}
+                <span
+                  className={`rounded px-1.5 py-0.5 text-[10px] font-semibold ${
+                    z.healthy
+                      ? "bg-emerald-500/15 text-emerald-300"
+                      : "bg-rose-500/20 text-rose-300"
+                  }`}
+                >
+                  {z.state}
+                </span>
+              </div>
+            </div>
+          ))}
+        </div>
+      )}
 
       {/* Volumes list (prioritizes unhealthy first) */}
       <div className="space-y-1">
@@ -134,8 +183,15 @@ export function StorageCard({ snapshot, onSelectVolume }: Props) {
               className="flex items-center justify-between rounded bg-slate-950/60 px-2.5 py-1.5 text-xs"
             >
               <div className="min-w-0 pr-2">
-                <div className="truncate font-mono text-[11px] text-slate-200">
-                  {d.hostId}:{d.deviceName}
+                <div className="flex items-center gap-1.5 truncate font-mono text-[11px] text-slate-200">
+                  <span className={d.stale ? "text-slate-500" : ""}>
+                    {d.hostId}:{d.deviceName}
+                  </span>
+                  {d.stale && (
+                    <span className="rounded bg-slate-800 px-1 py-0.2 text-[9px] text-slate-400">
+                      STALE
+                    </span>
+                  )}
                 </div>
                 <div className="truncate text-[10px] text-slate-500">
                   {d.model}
@@ -173,6 +229,39 @@ export function StorageCard({ snapshot, onSelectVolume }: Props) {
           {backups.length} healthy
         </span>
       </div>
+
+      {/* UPS (NUT) */}
+      {upsList.map((u) => (
+        <div
+          key={u.name}
+          className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-slate-950/70 px-3 py-2 font-mono text-[11px]"
+        >
+          <span className="flex items-center gap-1.5 text-slate-300">
+            <Battery
+              className={`h-3.5 w-3.5 ${
+                !u.online || u.onBattery || u.lowBattery
+                  ? "text-rose-400"
+                  : "text-emerald-400"
+              }`}
+            />
+            UPS ({u.model})
+          </span>
+          <span className="text-slate-300 tabular-nums">
+            <span
+              className={`mr-1.5 rounded px-1.5 py-0.5 text-[10px] font-semibold ${
+                u.online && !u.onBattery && !u.lowBattery
+                  ? "bg-emerald-500/15 text-emerald-300"
+                  : "bg-rose-500/20 text-rose-300"
+              }`}
+            >
+              {u.status}
+            </span>
+            {u.chargePct !== null ? `${u.chargePct}%` : "—"}
+            {u.loadPct !== null ? ` · ${u.loadPct}% load` : ""}
+            {u.runtimeSec !== null ? ` · ${formatUptime(u.runtimeSec)}` : ""}
+          </span>
+        </div>
+      ))}
     </div>
   );
 }

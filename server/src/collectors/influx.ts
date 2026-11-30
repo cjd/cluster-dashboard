@@ -1,10 +1,13 @@
 import type {
+  CoreDnsState,
   HistoryPoint,
   HistoryResponse,
   HistorySeries,
   NetworkState,
   NodeSummary,
   TraefikRouterStat,
+  UnifiApStat,
+  ZfsPoolSummary,
 } from "@cluster-dashboard/shared";
 import type { AppConfig } from "../config.js";
 import type { DashboardStore } from "../store.js";
@@ -69,10 +72,13 @@ type NodeMetricSlice = Partial<
   Pick<
     NodeSummary,
     | "cpuPct"
+    | "iowaitPct"
     | "memPct"
     | "memUsedGiB"
     | "memTotalGiB"
     | "swapPct"
+    | "swapUsedGiB"
+    | "swapTotalGiB"
     | "diskPct"
     | "diskUsedGiB"
     | "diskTotalGiB"
@@ -81,9 +87,139 @@ type NodeMetricSlice = Partial<
     | "load5"
     | "netRxMbps"
     | "netTxMbps"
+    | "netDropsPerMin"
+    | "netErrorsPerMin"
     | "uptimeSec"
   >
 >;
+
+export function parseWireGuardHandshakeAgeSec(
+  rawValue: string | number,
+  nowMs = Date.now()
+): number | null {
+  const s = String(rawValue).trim();
+  if (!s) return null;
+  let sec: number;
+  if (/^-?\d+$/.test(s)) {
+    const ns = BigInt(s);
+    if (ns <= 0n) return null;
+    sec = Number(ns / 1_000_000_000n);
+  } else {
+    const num = Number(s);
+    if (!Number.isFinite(num) || num <= 0) return null;
+    sec = Math.floor(num / 1e9);
+  }
+  if (sec < 1_577_836_800) return null;
+  return Math.max(0, Math.round(nowMs / 1000 - sec));
+}
+
+export function summarizeCoreDnsRows(
+  respRows: FluxRow[],
+  durDeltaRows: FluxRow[],
+  healthRows: FluxRow[],
+  windowSeconds = 300
+): CoreDnsState {
+  if (
+    respRows.length === 0 &&
+    durDeltaRows.length === 0 &&
+    healthRows.length === 0
+  ) {
+    return {
+      online: false,
+      qps: 0,
+      servfailCount5m: 0,
+      servfailPct: 0,
+      nxdomainPct: 0,
+      p95Ms: 0,
+      panics15m: 0,
+      forwardBroken15m: 0,
+      healthFailures15m: 0,
+    };
+  }
+
+  let totalResp = 0;
+  let servfail = 0;
+  let nxdomain = 0;
+
+  for (const r of respRows) {
+    const val = Number(r._value);
+    if (!Number.isFinite(val) || val < 0) continue;
+    totalResp += val;
+    const code = (r.rcode || "").toUpperCase();
+    if (code === "SERVFAIL") servfail += val;
+    else if (code === "NXDOMAIN") nxdomain += val;
+  }
+
+  // Reconstruct cumulative histogram quantile (p95) from bucket upper bounds
+  let infTotal = 0;
+  const numericBuckets: Array<{ le: number; count: number }> = [];
+  for (const r of durDeltaRows) {
+    const count = Number(r._value);
+    const field = (r._field || "").trim();
+    if (!Number.isFinite(count) || count < 0 || !field) continue;
+    if (field === "+Inf") {
+      infTotal += count;
+    } else {
+      const le = Number(field);
+      if (Number.isFinite(le)) {
+        numericBuckets.push({ le, count });
+      }
+    }
+  }
+  numericBuckets.sort((a, b) => a.le - b.le);
+
+  let p95Ms = 0;
+  const histTotal = Math.max(
+    infTotal,
+    numericBuckets.length > 0 ? numericBuckets[numericBuckets.length - 1].count : 0
+  );
+  if (histTotal > 0 && numericBuckets.length > 0) {
+    const target = histTotal * 0.95;
+    let prevLe = 0;
+    let prevCount = 0;
+    p95Ms = numericBuckets[numericBuckets.length - 1].le * 1000;
+    for (const b of numericBuckets) {
+      if (b.count >= target) {
+        const span = b.count - prevCount;
+        const frac = span > 0 ? Math.max(0, Math.min(1, (target - prevCount) / span)) : 0;
+        const sec = prevLe + (b.le - prevLe) * frac;
+        p95Ms = Number((sec * 1000).toFixed(1));
+        break;
+      }
+      prevLe = b.le;
+      prevCount = b.count;
+    }
+  }
+
+  let panics15m = 0;
+  let forwardBroken15m = 0;
+  let healthFailures15m = 0;
+  for (const r of healthRows) {
+    const val = Number(r._value);
+    if (!Number.isFinite(val) || val < 0) continue;
+    if (r._measurement === "coredns_panics_total") panics15m += val;
+    else if (r._measurement === "coredns_forward_healthcheck_broken_total") {
+      forwardBroken15m += val;
+    } else if (r._measurement === "coredns_health_request_failures_total") {
+      healthFailures15m += val;
+    }
+  }
+
+  const denom = totalResp > 0 ? totalResp : histTotal;
+  return {
+    online: true,
+    qps: Number((denom / windowSeconds).toFixed(2)),
+    servfailCount5m: Math.round(servfail),
+    servfailPct:
+      totalResp > 0 ? Number(((servfail / totalResp) * 100).toFixed(2)) : 0,
+    nxdomainPct:
+      totalResp > 0 ? Number(((nxdomain / totalResp) * 100).toFixed(1)) : 0,
+    p95Ms,
+    panics15m: Math.round(panics15m),
+    forwardBroken15m: Math.round(forwardBroken15m),
+    healthFailures15m: Math.round(healthFailures15m),
+  };
+}
 
 export function formatTraefikRouterName(raw: string): string {
   return (raw || "default")
@@ -109,7 +245,7 @@ export function summarizeTraefikRows(
 
   const routerStats = new Map<
     string,
-    { total: number; err5xx: number; p95Ms: number; hasDuration: boolean }
+    { total: number; err4xx: number; err5xx: number; p95Ms: number; hasDuration: boolean }
   >();
   let totalCount = 0;
   let total5xx = 0;
@@ -120,6 +256,7 @@ export function summarizeTraefikRows(
     if (!Number.isFinite(val)) continue;
     const cur = routerStats.get(router) || {
       total: 0,
+      err4xx: 0,
       err5xx: 0,
       p95Ms: 0,
       hasDuration: false,
@@ -129,6 +266,8 @@ export function summarizeTraefikRows(
     if (r.code && r.code.startsWith("5")) {
       cur.err5xx += val;
       total5xx += val;
+    } else if (r.code && r.code.startsWith("4")) {
+      cur.err4xx += val;
     }
     routerStats.set(router, cur);
   }
@@ -140,6 +279,7 @@ export function summarizeTraefikRows(
     if (!Number.isFinite(val) || val < 0) continue;
     const cur = routerStats.get(router) || {
       total: 0,
+      err4xx: 0,
       err5xx: 0,
       p95Ms: 0,
       hasDuration: false,
@@ -186,6 +326,8 @@ export function summarizeTraefikRows(
       router,
       requests: Math.round(st.total),
       rps: Number((st.total / windowSeconds).toFixed(2)),
+      error4xxPct:
+        st.total > 0 ? Number(((st.err4xx / st.total) * 100).toFixed(2)) : 0,
       error5xxPct:
         st.total > 0 ? Number(((st.err5xx / st.total) * 100).toFixed(2)) : 0,
       p95Ms: Math.round(st.p95Ms),
@@ -208,6 +350,7 @@ export class InfluxCollector {
   private readonly store: DashboardStore;
   private readonly getConfig: () => AppConfig;
   private timer: NodeJS.Timeout | null = null;
+  private unifiClientHistory: Array<{ ts: number; clients: number }> = [];
   private historyCache = new Map<
     string,
     { expiresAt: number; data: HistoryResponse }
@@ -255,19 +398,36 @@ export class InfluxCollector {
   async poll(): Promise<void> {
     const start = Date.now();
     try {
-      const [nodeMetrics, unifiState, traefikState] = await Promise.all([
+      const [
+        nodeMetrics,
+        wgAgeByIp,
+        zfsPools,
+        unifiState,
+        traefikState,
+        coreDnsState,
+      ] = await Promise.all([
         this.pollTelegraf(),
+        this.pollWireGuardPeers().catch(() => null),
+        this.pollZfs().catch(() => null),
         this.pollUnifi().catch(() => null),
         this.pollTraefik().catch(() => null),
+        this.pollCoreDns().catch(() => null),
       ]);
 
       if (nodeMetrics.size > 0) {
         this.store.mergeNodeInfluxMetrics(nodeMetrics);
       }
+      if (wgAgeByIp && wgAgeByIp.size > 0) {
+        this.store.mergeNodeWireGuardHandshakes(wgAgeByIp);
+      }
+      if (zfsPools && zfsPools.length > 0) {
+        this.store.setStorageState({ zfsPools });
+      }
 
       const netPartial: Partial<NetworkState> = {};
       if (unifiState) netPartial.unifi = unifiState;
       if (traefikState) netPartial.traefik = traefikState;
+      if (coreDnsState) netPartial.coredns = coreDnsState;
       if (Object.keys(netPartial).length > 0) {
         this.store.setNetworkState(netPartial);
       }
@@ -300,9 +460,9 @@ export class InfluxCollector {
 from(bucket: "${telegrafBucket}")
   |> range(start: -5m)
   |> filter(fn: (r) =>
-    (r._measurement == "cpu" and r.cpu == "cpu-total" and r._field == "usage_idle") or
+    (r._measurement == "cpu" and r.cpu == "cpu-total" and (r._field == "usage_idle" or r._field == "usage_iowait")) or
     (r._measurement == "mem" and (r._field == "used_percent" or r._field == "used" or r._field == "total")) or
-    (r._measurement == "swap" and r._field == "used_percent") or
+    (r._measurement == "swap" and (r._field == "used_percent" or r._field == "used" or r._field == "total")) or
     (r._measurement == "system" and (r._field == "load1" or r._field == "load5" or r._field == "uptime")) or
     (r._measurement == "disk" and (r.path == "/" or r.path == "/rootfs") and (r._field == "used_percent" or r._field == "used" or r._field == "total")) or
     (r._measurement == "temp" and r._field == "temp")
@@ -321,6 +481,8 @@ from(bucket: "${telegrafBucket}")
 
       if (meas === "cpu" && field === "usage_idle") {
         m.cpuPct = Number(Math.max(0, Math.min(100, 100 - val)).toFixed(1));
+      } else if (meas === "cpu" && field === "usage_iowait") {
+        m.iowaitPct = Number(Math.max(0, Math.min(100, val)).toFixed(1));
       } else if (meas === "mem" && field === "used_percent") {
         m.memPct = Number(val.toFixed(1));
       } else if (meas === "mem" && field === "used") {
@@ -329,6 +491,10 @@ from(bucket: "${telegrafBucket}")
         m.memTotalGiB = Number((val / 1024 ** 3).toFixed(2));
       } else if (meas === "swap" && field === "used_percent") {
         m.swapPct = Number(val.toFixed(1));
+      } else if (meas === "swap" && field === "used") {
+        m.swapUsedGiB = Number((val / 1024 ** 3).toFixed(2));
+      } else if (meas === "swap" && field === "total") {
+        m.swapTotalGiB = Number((val / 1024 ** 3).toFixed(2));
       } else if (meas === "system" && field === "load1") {
         m.load1 = Number(val.toFixed(2));
       } else if (meas === "system" && field === "load5") {
@@ -351,7 +517,7 @@ from(bucket: "${telegrafBucket}")
       }
     }
 
-    // Network throughput (sum across physical interfaces excluding lo)
+    // Network throughput & packet drops/errors (sum across physical interfaces excluding lo)
     try {
       const netFlux = `
 from(bucket: "${telegrafBucket}")
@@ -362,7 +528,19 @@ from(bucket: "${telegrafBucket}")
   |> group(columns: ["host", "_field"])
   |> sum()
 `;
-      const netRows = await this.queryFlux(netFlux);
+      const netErrFlux = `
+from(bucket: "${telegrafBucket}")
+  |> range(start: -3m)
+  |> filter(fn: (r) => r._measurement == "net" and r.interface != "lo" and (r._field == "drop_in" or r._field == "drop_out" or r._field == "err_in" or r._field == "err_out"))
+  |> derivative(unit: 1m, nonNegative: true)
+  |> last()
+  |> group(columns: ["host", "_field"])
+  |> sum()
+`;
+      const [netRows, errRows] = await Promise.all([
+        this.queryFlux(netFlux),
+        this.queryFlux(netErrFlux).catch(() => [] as FluxRow[]),
+      ]);
       for (const r of netRows) {
         const host = r.host;
         const val = Number(r._value);
@@ -372,11 +550,163 @@ from(bucket: "${telegrafBucket}")
         if (r._field === "bytes_recv") m.netRxMbps = mbps;
         if (r._field === "bytes_sent") m.netTxMbps = mbps;
       }
+      for (const r of errRows) {
+        const host = r.host;
+        const val = Number(r._value);
+        if (!host || !Number.isFinite(val) || val < 0) continue;
+        const m = ensure(host);
+        if (r._field === "drop_in" || r._field === "drop_out") {
+          m.netDropsPerMin = Number(((m.netDropsPerMin ?? 0) + val).toFixed(1));
+        } else if (r._field === "err_in" || r._field === "err_out") {
+          m.netErrorsPerMin = Number(((m.netErrorsPerMin ?? 0) + val).toFixed(1));
+        }
+      }
     } catch {
       // Optional derivative query failure shouldn't fail host metrics
     }
 
     return byNode;
+  }
+
+  private async pollWireGuardPeers(): Promise<Map<string, number>> {
+    const { telegrafBucket } = this.getConfig().influx;
+    const flux = `
+from(bucket: "${telegrafBucket}")
+  |> range(start: -15m)
+  |> filter(fn: (r) => r._measurement == "wireguard_peer" and (r._field == "allowed_peer_cidr" or r._field == "last_handshake_time_ns"))
+  |> last()
+`;
+    const rows = await this.queryFlux(flux);
+    const peers = new Map<string, { ip?: string; ageSec?: number }>();
+    const nowMs = Date.now();
+    for (const r of rows) {
+      const key = `${r.host || ""}|${r.device || ""}|${r.public_key || ""}`;
+      if (!r.public_key) continue;
+      const cur = peers.get(key) || {};
+      if (r._field === "allowed_peer_cidr") {
+        const ip = String(r._value || "").split("/")[0].trim();
+        if (ip) cur.ip = ip;
+      } else if (r._field === "last_handshake_time_ns") {
+        const age = parseWireGuardHandshakeAgeSec(r._value, nowMs);
+        if (age !== null) cur.ageSec = age;
+      }
+      peers.set(key, cur);
+    }
+
+    const ageByIp = new Map<string, number>();
+    for (const peer of peers.values()) {
+      if (!peer.ip || peer.ageSec === undefined) continue;
+      const existing = ageByIp.get(peer.ip);
+      if (existing === undefined || peer.ageSec < existing) {
+        ageByIp.set(peer.ip, peer.ageSec);
+      }
+    }
+    return ageByIp;
+  }
+
+  private async pollZfs(): Promise<ZfsPoolSummary[]> {
+    const { telegrafBucket } = this.getConfig().influx;
+    const flux = `
+from(bucket: "${telegrafBucket}")
+  |> range(start: -5m)
+  |> filter(fn: (r) =>
+    (r._measurement == "zfs_pool_health" and (r._field == "state" or r._field == "healthy")) or
+    (r._measurement == "zfs" and (r._field == "arcstats_hits" or r._field == "arcstats_misses" or r._field == "arcstats_size" or r._field == "dmu_tx_error" or r._field == "zil_commit_error_count"))
+  )
+  |> last()
+`;
+    const rows = await this.queryFlux(flux);
+    if (rows.length === 0) return [];
+
+    const hostArc = new Map<
+      string,
+      { hits: number; misses: number; size: number | null; errors: number }
+    >();
+    const poolMap = new Map<string, { host: string; pool: string; state: string; healthy: boolean }>();
+
+    for (const r of rows) {
+      const host = r.host || "node1";
+      if (r._measurement === "zfs") {
+        const val = Number(r._value);
+        if (!Number.isFinite(val)) continue;
+        const arc = hostArc.get(host) || { hits: 0, misses: 0, size: null, errors: 0 };
+        if (r._field === "arcstats_hits") arc.hits = val;
+        else if (r._field === "arcstats_misses") arc.misses = val;
+        else if (r._field === "arcstats_size") arc.size = val;
+        else if (r._field === "dmu_tx_error" || r._field === "zil_commit_error_count") {
+          arc.errors += val;
+        }
+        hostArc.set(host, arc);
+      } else if (r._measurement === "zfs_pool_health") {
+        const pool = r.pool || "tank";
+        const key = `${host}|${pool}`;
+        const cur = poolMap.get(key) || { host, pool, state: "UNKNOWN", healthy: true };
+        if (r._field === "state") {
+          cur.state = String(r._value || "UNKNOWN").trim().toUpperCase();
+          cur.healthy = cur.state === "ONLINE";
+        } else if (r._field === "healthy") {
+          cur.healthy = Number(r._value) === 1;
+        }
+        poolMap.set(key, cur);
+      }
+    }
+
+    return Array.from(poolMap.values()).map((p) => {
+      const arc = hostArc.get(p.host);
+      const total = arc ? arc.hits + arc.misses : 0;
+      const arcHitPct =
+        arc && total > 0 ? Number(((arc.hits / total) * 100).toFixed(1)) : null;
+      return {
+        host: p.host,
+        pool: p.pool,
+        state: p.state,
+        healthy: p.healthy,
+        arcHitPct,
+        arcSizeBytes: arc?.size ?? null,
+        errors: arc?.errors ?? 0,
+      };
+    });
+  }
+
+  private async pollCoreDns(): Promise<CoreDnsState> {
+    const { corednsBucket } = this.getConfig().influx;
+    const respFlux = `
+from(bucket: "${corednsBucket}")
+  |> range(start: -5m)
+  |> filter(fn: (r) => r._measurement == "coredns_dns_responses_total" and r._field == "counter")
+  |> difference(nonNegative: true)
+  |> sum()
+  |> group(columns: ["rcode"])
+  |> sum()
+`;
+    const durFlux = `
+from(bucket: "${corednsBucket}")
+  |> range(start: -5m)
+  |> filter(fn: (r) => r._measurement == "coredns_dns_request_duration_seconds")
+  |> difference(nonNegative: true)
+  |> sum()
+  |> group(columns: ["_field"])
+  |> sum()
+`;
+    const healthFlux = `
+from(bucket: "${corednsBucket}")
+  |> range(start: -15m)
+  |> filter(fn: (r) =>
+    r._measurement == "coredns_panics_total" or
+    r._measurement == "coredns_forward_healthcheck_broken_total" or
+    r._measurement == "coredns_health_request_failures_total"
+  )
+  |> difference(nonNegative: true)
+  |> sum()
+  |> group(columns: ["_measurement"])
+  |> sum()
+`;
+    const [respRows, durRows, healthRows] = await Promise.all([
+      this.queryFlux(respFlux),
+      this.queryFlux(durFlux),
+      this.queryFlux(healthFlux).catch(() => [] as FluxRow[]),
+    ]);
+    return summarizeCoreDnsRows(respRows, durRows, healthRows, 300);
   }
 
   private async pollUnifi(): Promise<NetworkState["unifi"]> {
@@ -385,7 +715,8 @@ from(bucket: "${telegrafBucket}")
 from(bucket: "${unifiBucket}")
   |> range(start: -5m)
   |> filter(fn: (r) =>
-    (r._measurement == "uap" and r._field == "num_sta") or
+    (r._measurement == "uap" and (r._field == "num_sta" or r._field == "uplink_up")) or
+    (r._measurement == "uap_radios" and (r._field == "cu_total" or r._field == "tx_retries" or r._field == "tx_packets" or r._field == "num_sta")) or
     (r._measurement == "usw" and r._field == "uptime") or
     (r._measurement == "clients" and r._field == "rx_bytes") or
     (r._measurement == "subsystems" and (r._field == "num_ap" or r._field == "num_sw" or r._field == "num_user" or r._field == "rx_bytes-r" or r._field == "tx_bytes-r" or r._field == "latency"))
@@ -404,12 +735,38 @@ from(bucket: "${unifiBucket}")
         wanRxMbps: 0,
         wanTxMbps: 0,
         wanLatencyMs: null,
+        aps: [],
+        clientDropPct: null,
       };
     }
 
     const aps = new Set<string>();
     const switches = new Set<string>();
     const clients = new Set<string>();
+    const apStatsMap = new Map<
+      string,
+      {
+        clients: number;
+        uplinkUp: boolean;
+        maxChannelUtilPct: number | null;
+        worstBand?: string;
+        radios: Map<string, { packets: number; retries: number; band?: string }>;
+      }
+    >();
+    const ensureAp = (name: string) => {
+      let cur = apStatsMap.get(name);
+      if (!cur) {
+        cur = {
+          clients: 0,
+          uplinkUp: true,
+          maxChannelUtilPct: null,
+          radios: new Map(),
+        };
+        apStatsMap.set(name, cur);
+      }
+      return cur;
+    };
+
     let subAps = 0;
     let subSw = 0;
     let subUsers = 0;
@@ -419,12 +776,36 @@ from(bucket: "${unifiBucket}")
 
     for (const r of rows) {
       const val = Number(r._value);
-      if (r._measurement === "uap" && r.name) aps.add(r.name);
-      if (r._measurement === "usw" && r.name) switches.add(r.name);
-      if (r._measurement === "clients" && (r.mac || r.name)) {
+      if (r._measurement === "uap" && r.name) {
+        aps.add(r.name);
+        const ap = ensureAp(r.name);
+        if (r._field === "num_sta" && Number.isFinite(val)) {
+          ap.clients = Math.round(val);
+        } else if (r._field === "uplink_up") {
+          const s = String(r._value).toLowerCase().trim();
+          ap.uplinkUp = s === "true" || s === "1";
+        }
+      } else if (r._measurement === "uap_radios" && r.device_name && Number.isFinite(val)) {
+        aps.add(r.device_name);
+        const ap = ensureAp(r.device_name);
+        const radioKey = `${r.radio || ""}|${r.band || ""}|${r.channel || ""}`;
+        const radio = ap.radios.get(radioKey) || { packets: 0, retries: 0, band: r.band };
+        if (r._field === "cu_total") {
+          if (ap.maxChannelUtilPct === null || val > ap.maxChannelUtilPct) {
+            ap.maxChannelUtilPct = Math.round(val);
+            ap.worstBand = r.band || r.radio;
+          }
+        } else if (r._field === "tx_packets") {
+          radio.packets = val;
+        } else if (r._field === "tx_retries") {
+          radio.retries = val;
+        }
+        ap.radios.set(radioKey, radio);
+      } else if (r._measurement === "usw" && r.name) {
+        switches.add(r.name);
+      } else if (r._measurement === "clients" && (r.mac || r.name)) {
         clients.add(r.mac || r.name);
-      }
-      if (r._measurement === "subsystems" && Number.isFinite(val)) {
+      } else if (r._measurement === "subsystems" && Number.isFinite(val)) {
         if (r._field === "num_ap") subAps = Math.max(subAps, val);
         if (r._field === "num_sw") subSw = Math.max(subSw, val);
         if (r._field === "num_user") subUsers = Math.max(subUsers, val);
@@ -434,8 +815,42 @@ from(bucket: "${unifiBucket}")
       }
     }
 
+    const apList: UnifiApStat[] = Array.from(apStatsMap.entries())
+      .map(([name, st]) => {
+        let maxRetryPct: number | null = null;
+        for (const rad of st.radios.values()) {
+          if (rad.packets >= 500) {
+            const pct = Math.min(100, (rad.retries / rad.packets) * 100);
+            if (maxRetryPct === null || pct > maxRetryPct) {
+              maxRetryPct = Number(pct.toFixed(1));
+            }
+          }
+        }
+        return {
+          name,
+          clients: st.clients,
+          uplinkUp: st.uplinkUp,
+          maxChannelUtilPct: st.maxChannelUtilPct,
+          txRetryPct: maxRetryPct,
+          worstBand: st.worstBand,
+        };
+      })
+      .sort((a, b) => a.name.localeCompare(b.name));
+
     const apsOnline = subAps || aps.size;
     const swOnline = subSw || switches.size;
+    const clientsTotal = subUsers || clients.size;
+
+    const nowMs = Date.now();
+    this.unifiClientHistory = this.unifiClientHistory.filter(
+      (p) => nowMs - p.ts <= 15 * 60_000
+    );
+    this.unifiClientHistory.push({ ts: nowMs, clients: clientsTotal });
+    const peakClients = Math.max(...this.unifiClientHistory.map((p) => p.clients));
+    const clientDropPct =
+      this.unifiClientHistory.length >= 2 && peakClients >= 20
+        ? Number(Math.max(0, ((peakClients - clientsTotal) / peakClients) * 100).toFixed(1))
+        : null;
 
     return {
       online: true,
@@ -443,10 +858,12 @@ from(bucket: "${unifiBucket}")
       apsTotal: Math.max(apsOnline, aps.size),
       switchesOnline: swOnline,
       switchesTotal: Math.max(swOnline, switches.size),
-      clientsTotal: subUsers || clients.size,
+      clientsTotal,
       wanRxMbps: wanRx,
       wanTxMbps: wanTx,
       wanLatencyMs: wanLat,
+      aps: apList,
+      clientDropPct,
     };
   }
 

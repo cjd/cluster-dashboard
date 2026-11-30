@@ -33,6 +33,8 @@ export class StorageCollector {
       const json = (await res.json()) as {
         data?: { summary?: Record<string, any> };
       };
+      const staleDays = this.getConfig().thresholds.scrutinyStaleDays;
+      const nowMs = Date.now();
       const summary = json.data?.summary || {};
       const drives: ScrutinyDriveSummary[] = Object.entries(summary).map(
         ([wwn, entry]: [string, any]) => {
@@ -42,6 +44,14 @@ export class StorageCollector {
           // Scrutiny bitmask: 0 = passed, 1 = failed SMART, 2 = failed Scrutiny, 3 = both
           const status: ScrutinyDriveSummary["status"] =
             rawStatus === 0 ? "passed" : rawStatus >= 2 ? "failed" : "warn";
+          const updatedAt =
+            smart.collector_date || dev.UpdatedAt || dev.updated_at || null;
+          const archived = Boolean(dev.archived);
+          const updatedMs = updatedAt ? Date.parse(updatedAt) : NaN;
+          const stale =
+            archived ||
+            (Number.isFinite(updatedMs) &&
+              nowMs - updatedMs > staleDays * 86_400_000);
 
           return {
             wwn,
@@ -57,14 +67,18 @@ export class StorageCollector {
             powerOnHours: Number.isFinite(Number(smart.power_on_hours))
               ? Number(smart.power_on_hours)
               : null,
-            updatedAt: smart.collector_date || dev.updated_at || null,
+            updatedAt,
+            archived,
+            stale,
           };
         }
       );
 
       drives.sort(
         (a, b) =>
-          a.hostId.localeCompare(b.hostId) || a.deviceName.localeCompare(b.deviceName)
+          Number(Boolean(a.stale)) - Number(Boolean(b.stale)) ||
+          a.hostId.localeCompare(b.hostId) ||
+          a.deviceName.localeCompare(b.deviceName)
       );
 
       this.store.setStorageState({ scrutinyDrives: drives });

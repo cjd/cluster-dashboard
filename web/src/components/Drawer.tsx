@@ -1,5 +1,7 @@
 import { useEffect, useState } from "react";
 import {
+  ChevronDown,
+  ChevronRight,
   ExternalLink,
   Eye,
   EyeOff,
@@ -116,6 +118,16 @@ export function Drawer({
     issues: IssueHistoryRecord[];
     ignores: HaIgnoreRecord[];
   }>({ issues: [], ignores: [] });
+  const [expandedHaGroups, setExpandedHaGroups] = useState<Set<string>>(new Set());
+
+  const toggleHaGroup = (groupKey: string) => {
+    setExpandedHaGroups((prev) => {
+      const next = new Set(prev);
+      if (next.has(groupKey)) next.delete(groupKey);
+      else next.add(groupKey);
+      return next;
+    });
+  };
 
   const loadTargetData = async (current: DrawerTarget) => {
     setLogs([]);
@@ -257,6 +269,40 @@ export function Drawer({
                   </div>
                 </div>
 
+                <div className="grid grid-cols-2 gap-2 font-mono text-xs tabular-nums sm:grid-cols-4">
+                  <div className="rounded-lg bg-slate-950 p-2">
+                    <div className="text-[10px] text-slate-500">IOwait</div>
+                    <div className="mt-0.5 font-semibold text-slate-200">
+                      {node.iowaitPct !== undefined ? `${node.iowaitPct.toFixed(1)}%` : "—"}
+                    </div>
+                  </div>
+                  <div className="rounded-lg bg-slate-950 p-2">
+                    <div className="text-[10px] text-slate-500">Swap</div>
+                    <div className="mt-0.5 font-semibold text-slate-200">
+                      {node.swapPct.toFixed(0)}%
+                    </div>
+                  </div>
+                  <div className="rounded-lg bg-slate-950 p-2">
+                    <div className="text-[10px] text-slate-500">NIC Drop/Err</div>
+                    <div className="mt-0.5 font-semibold text-slate-200">
+                      {(node.netDropsPerMin ?? 0).toFixed(0)} / {(node.netErrorsPerMin ?? 0).toFixed(0)} /m
+                    </div>
+                  </div>
+                  <div className="rounded-lg bg-slate-950 p-2">
+                    <div className="text-[10px] text-slate-500">
+                      {node.isRemote ? "WG Handshake" : "Load (5m)"}
+                    </div>
+                    <div className="mt-0.5 font-semibold text-slate-200">
+                      {node.isRemote
+                        ? node.wgLastHandshakeAgeSec !== null &&
+                          node.wgLastHandshakeAgeSec !== undefined
+                          ? `${node.wgLastHandshakeAgeSec}s ago`
+                          : "—"
+                        : `${node.load5.toFixed(2)} (${node.cpuCores || 4}c)`}
+                    </div>
+                  </div>
+                </div>
+
                 {isAdmin && (
                   <div className="flex flex-wrap gap-2">
                     <button
@@ -293,8 +339,13 @@ export function Drawer({
                           key={d.wwn}
                           className="flex items-center justify-between rounded bg-slate-950 px-3 py-2 font-mono text-xs"
                         >
-                          <span>
+                          <span className="flex items-center gap-1.5">
                             {d.deviceName} · {d.model}
+                            {d.stale && (
+                              <span className="rounded bg-slate-800 px-1.5 py-0.5 text-[10px] text-slate-400">
+                                STALE
+                              </span>
+                            )}
                           </span>
                           <span
                             className={
@@ -543,6 +594,35 @@ export function Drawer({
 
           {target.kind === "ha" && (() => {
             const ha = snapshot.homeAssistant;
+            const groupsMap = new Map<
+              string,
+              {
+                key: string;
+                hasIntegration: boolean;
+                domains: Set<string>;
+                items: typeof ha.unavailableEntities;
+                activeCount: number;
+              }
+            >();
+            for (const ent of ha.unavailableEntities) {
+              const key = ent.integration || ent.domain;
+              const grp = groupsMap.get(key) || {
+                key,
+                hasIntegration: Boolean(ent.integration),
+                domains: new Set<string>(),
+                items: [],
+                activeCount: 0,
+              };
+              grp.domains.add(ent.domain);
+              grp.items.push(ent);
+              if (!ent.ignored) grp.activeCount += 1;
+              groupsMap.set(key, grp);
+            }
+            const groups = Array.from(groupsMap.values()).sort(
+              (a, b) => b.activeCount - a.activeCount || b.items.length - a.items.length
+            );
+            const activeUnavailCount = ha.unavailableEntities.filter((e) => !e.ignored).length;
+
             return (
               <>
                 {isAdmin && (
@@ -592,49 +672,157 @@ export function Drawer({
                   </div>
                 )}
 
+                {ha.staleSensors && ha.staleSensors.length > 0 && (
+                  <div>
+                    <h4 className="mb-1.5 text-xs font-semibold uppercase text-amber-300">
+                      Frozen Core Energy Sensors ({ha.staleSensors.length})
+                    </h4>
+                    <div className="space-y-1">
+                      {ha.staleSensors.map((s) => (
+                        <div
+                          key={s.entityId}
+                          className="flex items-center justify-between rounded border border-amber-500/30 bg-slate-950 px-3 py-1.5 font-mono text-xs"
+                        >
+                          <div className="min-w-0">
+                            <div className="truncate text-slate-200">{s.friendlyName}</div>
+                            <div className="truncate text-[10px] text-slate-500">
+                              {s.entityId} · value {s.state}
+                            </div>
+                          </div>
+                          <span className="shrink-0 text-amber-300">
+                            {s.staleMinutes}m stale
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
                 <div>
                   <h4 className="mb-1.5 text-xs font-semibold uppercase text-slate-400">
-                    Unavailable Entities ({ha.unavailableEntities.length})
+                    Unavailable Entities by Integration ({activeUnavailCount} active /{" "}
+                    {ha.unavailableEntities.length} total)
                   </h4>
-                  <div className="max-h-56 space-y-1 overflow-y-auto">
-                    {ha.unavailableEntities.map((ent) => (
-                      <div
-                        key={ent.entityId}
-                        className="flex items-center justify-between gap-2 rounded bg-slate-950 px-3 py-1.5 text-xs"
-                      >
-                        <div className="min-w-0">
-                          <div className="truncate font-mono text-slate-200">
-                            {ent.entityId}
-                            {ent.ignored && (
-                              <span className="ml-2 rounded bg-slate-800 px-1.5 py-0.5 text-[10px] text-slate-400">
-                                ignored
+                  <div className="max-h-72 space-y-1.5 overflow-y-auto">
+                    {groups.map((grp) => {
+                      const isExpanded = expandedHaGroups.has(grp.key);
+                      const singleDomain =
+                        grp.domains.size === 1 ? Array.from(grp.domains)[0] : null;
+                      return (
+                        <div
+                          key={grp.key}
+                          className="rounded-lg border border-slate-800 bg-slate-950"
+                        >
+                          <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 text-xs">
+                            <button
+                              onClick={() => toggleHaGroup(grp.key)}
+                              className="flex min-w-0 flex-1 items-center gap-1.5 text-left"
+                            >
+                              {isExpanded ? (
+                                <ChevronDown className="h-3.5 w-3.5 shrink-0 text-slate-400" />
+                              ) : (
+                                <ChevronRight className="h-3.5 w-3.5 shrink-0 text-slate-400" />
+                              )}
+                              <span className="truncate font-mono font-semibold text-slate-200">
+                                {grp.key}
                               </span>
+                              <span
+                                className={`rounded px-1.5 py-0.5 font-mono text-[10px] ${
+                                  grp.activeCount > 0
+                                    ? "bg-amber-500/20 text-amber-300"
+                                    : "bg-slate-800 text-slate-400"
+                                }`}
+                              >
+                                {grp.activeCount} / {grp.items.length}
+                              </span>
+                            </button>
+                            {isAdmin && grp.activeCount > 0 && (
+                              <div className="flex shrink-0 items-center gap-1">
+                                {grp.hasIntegration && (
+                                  <button
+                                    onClick={() =>
+                                      onTriggerAction(
+                                        actionHintToPending({
+                                          type: "ha.entity.ignore",
+                                          label: `Ignore ${grp.key}`,
+                                          target: {
+                                            pattern: `integration:${grp.key}`,
+                                          },
+                                        })
+                                      )
+                                    }
+                                    className="flex items-center gap-1 rounded bg-slate-800 px-2 py-0.5 text-[10px] text-slate-300 hover:bg-slate-700"
+                                  >
+                                    <EyeOff className="h-3 w-3" /> Ignore Integration
+                                  </button>
+                                )}
+                                {singleDomain && (
+                                  <button
+                                    onClick={() =>
+                                      onTriggerAction(
+                                        actionHintToPending({
+                                          type: "ha.entity.ignore",
+                                          label: `Ignore ${singleDomain}.*`,
+                                          target: {
+                                            pattern: `^${singleDomain.replace(/\./g, "\\.")}\\..*$`,
+                                          },
+                                        })
+                                      )
+                                    }
+                                    className="flex items-center gap-1 rounded bg-slate-800 px-2 py-0.5 text-[10px] text-slate-300 hover:bg-slate-700"
+                                  >
+                                    <EyeOff className="h-3 w-3" /> Ignore Domain
+                                  </button>
+                                )}
+                              </div>
                             )}
                           </div>
-                          <div className="truncate text-[11px] text-slate-500">
-                            {ent.friendlyName} ({ent.integration || ent.domain})
-                          </div>
+
+                          {isExpanded && (
+                            <div className="space-y-1 border-t border-slate-800/80 p-2">
+                              {grp.items.map((ent) => (
+                                <div
+                                  key={ent.entityId}
+                                  className="flex items-center justify-between gap-2 rounded bg-slate-900/70 px-2.5 py-1 text-xs"
+                                >
+                                  <div className="min-w-0">
+                                    <div className="truncate font-mono text-[11px] text-slate-200">
+                                      {ent.entityId}
+                                      {ent.ignored && (
+                                        <span className="ml-2 rounded bg-slate-800 px-1.5 py-0.5 text-[10px] text-slate-400">
+                                          ignored
+                                        </span>
+                                      )}
+                                    </div>
+                                    <div className="truncate text-[10px] text-slate-500">
+                                      {ent.friendlyName} ({ent.domain})
+                                    </div>
+                                  </div>
+                                  {isAdmin && !ent.ignored && (
+                                    <button
+                                      onClick={() =>
+                                        onTriggerAction(
+                                          actionHintToPending({
+                                            type: "ha.entity.ignore",
+                                            label: "Ignore",
+                                            target: {
+                                              pattern: `^${ent.entityId.replace(/\./g, "\\.")}$`,
+                                            },
+                                          })
+                                        )
+                                      }
+                                      className="flex shrink-0 items-center gap-1 rounded bg-slate-800 px-2 py-0.5 text-[10px] text-slate-300 hover:bg-slate-700"
+                                    >
+                                      <EyeOff className="h-3 w-3" /> Ignore
+                                    </button>
+                                  )}
+                                </div>
+                              ))}
+                            </div>
+                          )}
                         </div>
-                        {isAdmin && !ent.ignored && (
-                          <button
-                            onClick={() =>
-                              onTriggerAction(
-                                actionHintToPending({
-                                  type: "ha.entity.ignore",
-                                  label: "Ignore",
-                                  target: {
-                                    pattern: `^${ent.entityId.replace(/\./g, "\\.")}$`,
-                                  },
-                                })
-                              )
-                            }
-                            className="flex shrink-0 items-center gap-1 rounded bg-slate-800 px-2 py-1 text-[11px] text-slate-300 hover:bg-slate-700"
-                          >
-                            <EyeOff className="h-3 w-3" /> Ignore
-                          </button>
-                        )}
-                      </div>
-                    ))}
+                      );
+                    })}
                   </div>
                 </div>
 
@@ -709,6 +897,34 @@ export function Drawer({
                   {formatRelativeTime(target.issue.lastSeen)}
                 </div>
               </div>
+
+              {target.issue.groupedChildren && target.issue.groupedChildren.length > 0 && (
+                <div>
+                  <h4 className="mb-1.5 text-xs font-semibold uppercase text-slate-400">
+                    Grouped Downstream Alerts ({target.issue.groupedChildren.length})
+                  </h4>
+                  <div className="space-y-1.5">
+                    {target.issue.groupedChildren.map((child) => (
+                      <div
+                        key={child.id}
+                        className="rounded-lg border border-slate-800 bg-slate-950 px-3 py-2 text-xs"
+                      >
+                        <div className="flex items-center justify-between gap-2 font-mono">
+                          <span className="font-semibold text-slate-200">{child.title}</span>
+                          <span className="text-[10px] uppercase text-slate-400">
+                            {child.severity} · {child.source}
+                          </span>
+                        </div>
+                        {child.detail && (
+                          <div className="mt-0.5 text-[11px] text-slate-400">
+                            {child.detail}
+                          </div>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
 
               <div className="flex flex-wrap gap-2">
                 {isAdmin && target.issue.actionHint && (

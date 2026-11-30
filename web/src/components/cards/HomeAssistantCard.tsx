@@ -82,10 +82,15 @@ export function HomeAssistantCard({
           </div>
           <div
             className={`text-[10px] ${
-              unavailActive.length > 0 ? "text-amber-400" : "text-slate-400"
+              unavailActive.length > 0 || (ha.staleSensors?.length ?? 0) > 0
+                ? "text-amber-400"
+                : "text-slate-400"
             }`}
           >
             {unavailActive.length} unavail
+            {(ha.staleSensors?.length ?? 0) > 0
+              ? ` · ${ha.staleSensors?.length} stale`
+              : ""}
           </div>
         </button>
 
@@ -247,10 +252,20 @@ export function HomeAssistantCard({
             {eco.frigate.coralInferenceMs !== null
               ? `${eco.frigate.coralInferenceMs}ms`
               : "—"}
+            {eco.frigate.coralTempC !== null && eco.frigate.coralTempC !== undefined
+              ? ` ${eco.frigate.coralTempC.toFixed(0)}°C`
+              : ""}
             {" · "}
             {eco.frigate.cameras.filter((c) => !c.offline).length}/
             {eco.frigate.cameras.length} cams
           </div>
+          {(eco.frigate.recordingsPct !== null && eco.frigate.recordingsPct !== undefined) ||
+          (eco.frigate.shmPct !== null && eco.frigate.shmPct !== undefined) ? (
+            <div className="mt-0.5 font-mono text-[10px] text-slate-500 tabular-nums">
+              Rec {eco.frigate.recordingsPct?.toFixed(0) ?? "—"}% · shm{" "}
+              {eco.frigate.shmPct?.toFixed(0) ?? "—"}%
+            </div>
+          ) : null}
         </a>
 
         <a
@@ -272,6 +287,11 @@ export function HomeAssistantCard({
           <div className="mt-1 font-mono text-[10px] text-slate-400 tabular-nums">
             {eco.esphome.devicesOnline}/{eco.esphome.devicesTotal} devs ·{" "}
             {eco.esphome.buildersReady}/{eco.esphome.buildersTotal} bld
+            {eco.esphome.updatesAvailable > 0 && (
+              <span className="ml-1 text-cyan-300">
+                · +{eco.esphome.updatesAvailable} upd
+              </span>
+            )}
           </div>
         </a>
 
@@ -297,6 +317,21 @@ export function HomeAssistantCard({
             Z2M {eco.zigbee2mqtt.devicesTotal} · MQTT{" "}
             {eco.mqtt.clientsConnected ?? "—"}
           </div>
+          {(eco.zigbee2mqtt.devicesOffline.length > 0 ||
+            (eco.zigbee2mqtt.lowLqiDevices?.length ?? 0) > 0) && (
+            <div className="mt-0.5 font-mono text-[10px] text-amber-300 tabular-nums">
+              {eco.zigbee2mqtt.devicesOffline.length > 0
+                ? `${eco.zigbee2mqtt.devicesOffline.length} off`
+                : ""}
+              {eco.zigbee2mqtt.devicesOffline.length > 0 &&
+              (eco.zigbee2mqtt.lowLqiDevices?.length ?? 0) > 0
+                ? " · "
+                : ""}
+              {(eco.zigbee2mqtt.lowLqiDevices?.length ?? 0) > 0
+                ? `${eco.zigbee2mqtt.lowLqiDevices?.length} low LQI`
+                : ""}
+            </div>
+          )}
         </a>
       </div>
 
