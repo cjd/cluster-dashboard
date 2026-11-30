@@ -119,6 +119,7 @@ export function Drawer({
     ignores: HaIgnoreRecord[];
   }>({ issues: [], ignores: [] });
   const [expandedHaGroups, setExpandedHaGroups] = useState<Set<string>>(new Set());
+  const [showIgnoredHa, setShowIgnoredHa] = useState(false);
 
   const toggleHaGroup = (groupKey: string) => {
     setExpandedHaGroups((prev) => {
@@ -594,6 +595,11 @@ export function Drawer({
 
           {target.kind === "ha" && (() => {
             const ha = snapshot.homeAssistant;
+            const activeUnavailCount = ha.unavailableEntities.filter((e) => !e.ignored).length;
+            const ignoredUnavailCount = ha.unavailableEntities.length - activeUnavailCount;
+            const visibleUnavail = showIgnoredHa
+              ? ha.unavailableEntities
+              : ha.unavailableEntities.filter((e) => !e.ignored);
             const groupsMap = new Map<
               string,
               {
@@ -604,7 +610,7 @@ export function Drawer({
                 activeCount: number;
               }
             >();
-            for (const ent of ha.unavailableEntities) {
+            for (const ent of visibleUnavail) {
               const key = ent.integration || ent.domain;
               const grp = groupsMap.get(key) || {
                 key,
@@ -621,7 +627,6 @@ export function Drawer({
             const groups = Array.from(groupsMap.values()).sort(
               (a, b) => b.activeCount - a.activeCount || b.items.length - a.items.length
             );
-            const activeUnavailCount = ha.unavailableEntities.filter((e) => !e.ignored).length;
 
             return (
               <>
@@ -699,11 +704,34 @@ export function Drawer({
                 )}
 
                 <div>
-                  <h4 className="mb-1.5 text-xs font-semibold uppercase text-slate-400">
-                    Unavailable Entities by Integration ({activeUnavailCount} active /{" "}
-                    {ha.unavailableEntities.length} total)
-                  </h4>
+                  <div className="mb-1.5 flex items-center justify-between gap-2">
+                    <h4 className="text-xs font-semibold uppercase text-slate-400">
+                      Unavailable Entities by Integration ({activeUnavailCount} active
+                      {showIgnoredHa ? ` / ${ha.unavailableEntities.length} total` : ""})
+                    </h4>
+                    {ignoredUnavailCount > 0 && (
+                      <button
+                        onClick={() => setShowIgnoredHa((prev) => !prev)}
+                        className="flex items-center gap-1 rounded bg-slate-800 px-2 py-0.5 text-[11px] text-slate-300 hover:bg-slate-700"
+                      >
+                        {showIgnoredHa ? (
+                          <>
+                            <EyeOff className="h-3 w-3" /> Hide ignored
+                          </>
+                        ) : (
+                          <>
+                            <Eye className="h-3 w-3" /> Show ignored ({ignoredUnavailCount})
+                          </>
+                        )}
+                      </button>
+                    )}
+                  </div>
                   <div className="max-h-72 space-y-1.5 overflow-y-auto">
+                    {groups.length === 0 && (
+                      <div className="rounded-lg border border-slate-800 bg-slate-950 px-3 py-4 text-center text-xs text-slate-500">
+                        No active unavailable entities.
+                      </div>
+                    )}
                     {groups.map((grp) => {
                       const isExpanded = expandedHaGroups.has(grp.key);
                       const singleDomain =
@@ -733,7 +761,9 @@ export function Drawer({
                                     : "bg-slate-800 text-slate-400"
                                 }`}
                               >
-                                {grp.activeCount} / {grp.items.length}
+                                {showIgnoredHa
+                                  ? `${grp.activeCount} / ${grp.items.length}`
+                                  : grp.activeCount}
                               </span>
                             </button>
                             {isAdmin && grp.activeCount > 0 && (
