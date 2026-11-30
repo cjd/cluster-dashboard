@@ -99,6 +99,7 @@ export function summarizeTraefikRows(
   if (reqRows.length === 0 && durRows.length === 0) {
     return {
       online: false,
+      totalRequests: 0,
       totalRps: 0,
       error5xxPct: 0,
       p95Ms: 0,
@@ -108,17 +109,21 @@ export function summarizeTraefikRows(
 
   const routerStats = new Map<
     string,
-    { total: number; err5xx: number; p95Ms: number }
+    { total: number; err5xx: number; p95Ms: number; hasDuration: boolean }
   >();
   let totalCount = 0;
   let total5xx = 0;
-  let maxP95 = 0;
 
   for (const r of reqRows) {
     const router = formatTraefikRouterName(r.router || "default");
     const val = Number(r._value);
     if (!Number.isFinite(val)) continue;
-    const cur = routerStats.get(router) || { total: 0, err5xx: 0, p95Ms: 0 };
+    const cur = routerStats.get(router) || {
+      total: 0,
+      err5xx: 0,
+      p95Ms: 0,
+      hasDuration: false,
+    };
     cur.total += val;
     totalCount += val;
     if (r.code && r.code.startsWith("5")) {
@@ -129,19 +134,57 @@ export function summarizeTraefikRows(
   }
 
   for (const r of durRows) {
+    if (r.protocol && r.protocol !== "http") continue;
     const router = formatTraefikRouterName(r.router || "default");
     const val = Number(r._value);
-    if (!Number.isFinite(val)) continue;
-    const cur = routerStats.get(router) || { total: 0, err5xx: 0, p95Ms: 0 };
-    const ms = val < 60 ? val * 1000 : val;
+    if (!Number.isFinite(val) || val < 0) continue;
+    const cur = routerStats.get(router) || {
+      total: 0,
+      err5xx: 0,
+      p95Ms: 0,
+      hasDuration: false,
+    };
+    const ms = val * 1000;
     cur.p95Ms = Math.max(cur.p95Ms, ms);
-    maxP95 = Math.max(maxP95, ms);
+    cur.hasDuration = true;
     routerStats.set(router, cur);
+  }
+
+  let overallP95Ms = 0;
+  const weighted = Array.from(routerStats.values())
+    .filter((st) => st.hasDuration && st.total > 0)
+    .sort((a, b) => a.p95Ms - b.p95Ms);
+  if (weighted.length > 0) {
+    const totalWeight = weighted.reduce((sum, st) => sum + st.total, 0);
+    const target = totalWeight * 0.95;
+    let cum = 0;
+    overallP95Ms = weighted[weighted.length - 1].p95Ms;
+    for (const st of weighted) {
+      cum += st.total;
+      if (cum >= target) {
+        overallP95Ms = st.p95Ms;
+        break;
+      }
+    }
+  } else {
+    const unweighted = Array.from(routerStats.values())
+      .filter((st) => st.hasDuration)
+      .sort((a, b) => a.p95Ms - b.p95Ms);
+    if (unweighted.length > 0) {
+      overallP95Ms =
+        unweighted[
+          Math.min(
+            unweighted.length - 1,
+            Math.ceil(unweighted.length * 0.95) - 1
+          )
+        ].p95Ms;
+    }
   }
 
   const routers: TraefikRouterStat[] = Array.from(routerStats.entries())
     .map(([router, st]) => ({
       router,
+      requests: Math.round(st.total),
       rps: Number((st.total / windowSeconds).toFixed(2)),
       error5xxPct:
         st.total > 0 ? Number(((st.err5xx / st.total) * 100).toFixed(2)) : 0,
@@ -152,10 +195,11 @@ export function summarizeTraefikRows(
 
   return {
     online: true,
+    totalRequests: Math.round(totalCount),
     totalRps: Number((totalCount / windowSeconds).toFixed(2)),
     error5xxPct:
       totalCount > 0 ? Number(((total5xx / totalCount) * 100).toFixed(2)) : 0,
-    p95Ms: Math.round(maxP95),
+    p95Ms: Math.round(overallP95Ms),
     routers,
   };
 }
@@ -418,7 +462,7 @@ from(bucket: "${traefikBucket}")
     const durFlux = `
 from(bucket: "${traefikBucket}")
   |> range(start: -5m)
-  |> filter(fn: (r) => r._measurement == "traefik.router.request.duration" and r._field == "p95")
+  |> filter(fn: (r) => r._measurement == "traefik.router.request.duration" and r._field == "p95" and r.protocol == "http")
   |> group(columns: ["router"])
   |> mean()
 `;

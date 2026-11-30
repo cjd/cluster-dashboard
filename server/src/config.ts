@@ -22,6 +22,7 @@ export interface ThresholdConfig {
   driveTempWarnC: number;
   traefik5xxWarnPct: number;
   traefikP95WarnMs: number;
+  traefikP95MinRequests: number;
   lokiPodErrorsWarn15m: number;
   lokiSystemdErrorsWarn15m: number;
   frigateCoralWarnMs: number;
@@ -128,6 +129,7 @@ const DEFAULT_THRESHOLDS: ThresholdConfig = {
   driveTempWarnC: 55,
   traefik5xxWarnPct: 1.0,
   traefikP95WarnMs: 2000,
+  traefikP95MinRequests: 10,
   lokiPodErrorsWarn15m: 25,
   lokiSystemdErrorsWarn15m: 25,
   frigateCoralWarnMs: 30,

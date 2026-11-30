@@ -351,6 +351,7 @@ export interface HaEcosystemState {
 
 export interface TraefikRouterStat {
   router: string;
+  requests?: number;
   rps: number;
   error5xxPct: number;
   p95Ms: number;
@@ -379,6 +380,7 @@ export interface NetworkState {
   };
   traefik: {
     online: boolean;
+    totalRequests?: number;
     totalRps: number;
     error5xxPct: number;
     p95Ms: number;

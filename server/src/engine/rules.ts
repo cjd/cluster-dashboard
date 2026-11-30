@@ -850,17 +850,32 @@ export function evaluateRules(
       { metric: `${traefik.error5xxPct.toFixed(2)}%`, deepLink: links.traefik }
     );
   }
+  const traefikTotalRequests =
+    traefik.totalRequests ?? Math.round(traefik.totalRps * 300);
   if (
     traefik.online &&
-    checkSustained("net:traefik:p95", traefik.p95Ms > t.traefikP95WarnMs)
+    checkSustained(
+      "net:traefik:p95",
+      traefikTotalRequests >= t.traefikP95MinRequests &&
+        traefik.p95Ms > t.traefikP95WarnMs
+    )
   ) {
+    const slowRouters = [...traefik.routers]
+      .filter((r) => r.p95Ms > t.traefikP95WarnMs)
+      .sort((a, b) => b.p95Ms - a.p95Ms)
+      .slice(0, 3)
+      .map((r) => `${r.router} (${r.p95Ms} ms)`);
+    const detail =
+      slowRouters.length > 0
+        ? `Ingress p95 response latency at ${traefik.p95Ms.toFixed(0)} ms — slowest: ${slowRouters.join(", ")}`
+        : `Ingress p95 response latency at ${traefik.p95Ms.toFixed(0)} ms`;
     addIssue(
       "net:traefik:p95",
       "warning",
       "network",
       "traefik",
       `Traefik high p95 latency`,
-      `Ingress p95 response latency at ${traefik.p95Ms.toFixed(0)} ms`,
+      detail,
       { metric: `${traefik.p95Ms.toFixed(0)} ms`, deepLink: links.traefik }
     );
   }

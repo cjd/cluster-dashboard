@@ -278,12 +278,113 @@ describe("evaluateRules", () => {
       300
     );
     expect(summary.online).toBe(true);
+    expect(summary.totalRequests).toBe(300);
     expect(summary.totalRps).toBe(1);
     expect(summary.error5xxPct).toBeCloseTo(3.33, 2);
-    expect(summary.p95Ms).toBe(42);
+    expect(summary.p95Ms).toBe(15);
     expect(summary.routers[0].router).toBe("default-jellyfin");
     expect(summary.routers[0].error5xxPct).toBe(100);
+    expect(summary.routers[0].p95Ms).toBe(42);
     expect(summary.routers[1].router).toBe("default-dex");
+    expect(summary.routers[1].p95Ms).toBe(15);
+  });
+
+  it("resists single-request outliers, filters non-HTTP protocols, and converts >60s durations", () => {
+    const reqCsv = `,result,table,_value,code,router
+,,0,250,200,default-qbittorrent-b39ceaab33b00f9dec58@kubernetescrd
+,,1,1,200,default-cluster-dashboard-993c8a2365c8e6869ecc@kubernetescrd
+`;
+    const durCsv = `,result,table,_value,protocol,router
+,,0,0.025,http,default-qbittorrent-b39ceaab33b00f9dec58@kubernetescrd
+,,1,2.304,http,default-cluster-dashboard-993c8a2365c8e6869ecc@kubernetescrd
+,,2,12545.4,websocket,default-musicassist-df741aad99e533aa34a5@kubernetescrd
+,,3,45.0,sse,default-sample-mcp-00000000000000000000@kubernetescrd
+`;
+    const healthy = summarizeTraefikRows(
+      parseFluxCsv(reqCsv),
+      parseFluxCsv(durCsv),
+      300
+    );
+    expect(healthy.totalRequests).toBe(251);
+    expect(healthy.p95Ms).toBe(25);
+    expect(
+      healthy.routers.find((r) => r.router === "default-cluster-dashboard")?.p95Ms
+    ).toBe(2304);
+    expect(
+      healthy.routers.some((r) => r.router === "default-musicassist")
+    ).toBe(false);
+
+    const degradedReqCsv = `,result,table,_value,code,router
+,,0,90,200,default-qbittorrent-b39ceaab33b00f9dec58@kubernetescrd
+,,1,10,200,default-nginx-5c416d39dc9f630f4c2d@kubernetescrd
+`;
+    const degradedDurCsv = `,result,table,_value,protocol,router
+,,0,0.02,http,default-qbittorrent-b39ceaab33b00f9dec58@kubernetescrd
+,,1,2.5,http,default-nginx-5c416d39dc9f630f4c2d@kubernetescrd
+`;
+    const degraded = summarizeTraefikRows(
+      parseFluxCsv(degradedReqCsv),
+      parseFluxCsv(degradedDurCsv),
+      300
+    );
+    expect(degraded.p95Ms).toBeGreaterThanOrEqual(2500);
+
+    const longHttpReqCsv = `,result,table,_value,code,router
+,,0,20,200,default-forgejo-bc6105d94146292465d9@kubernetescrd
+`;
+    const longHttpDurCsv = `,result,table,_value,protocol,router
+,,0,65.5,http,default-forgejo-bc6105d94146292465d9@kubernetescrd
+`;
+    const longHttp = summarizeTraefikRows(
+      parseFluxCsv(longHttpReqCsv),
+      parseFluxCsv(longHttpDurCsv),
+      300
+    );
+    expect(longHttp.p95Ms).toBe(65500);
+  });
+
+  it("enforces min request volume for Traefik p95 alerts and includes slow routers", () => {
+    const cfg = loadConfig({});
+    cfg.thresholds.hysteresisSec = 60;
+    cfg.thresholds.traefikP95WarnMs = 2000;
+    cfg.thresholds.traefikP95MinRequests = 10;
+
+    // Low traffic (< 10 requests): should NOT trigger even past hysteresis
+    const lowVol = makeBaseState();
+    lowVol.network.traefik = {
+      online: true,
+      totalRequests: 5,
+      totalRps: 0.02,
+      error5xxPct: 0,
+      p95Ms: 2500,
+      routers: [
+        { router: "default-cluster-dashboard", requests: 5, rps: 0.02, error5xxPct: 0, p95Ms: 2500 },
+      ],
+    };
+    evaluateRules(lowVol, cfg, db, hysteresis, 100_000);
+    let res = evaluateRules(lowVol, cfg, db, hysteresis, 170_000);
+    expect(res.activeIssues.some((i) => i.id === "net:traefik:p95")).toBe(false);
+
+    // High enough traffic (>= 10 requests): fires after hysteresis with router details
+    const highVol = makeBaseState();
+    highVol.network.traefik = {
+      online: true,
+      totalRequests: 120,
+      totalRps: 0.4,
+      error5xxPct: 0,
+      p95Ms: 2450,
+      routers: [
+        { router: "default-dex", requests: 100, rps: 0.33, error5xxPct: 0, p95Ms: 12 },
+        { router: "default-nginx", requests: 15, rps: 0.05, error5xxPct: 0, p95Ms: 2450 },
+        { router: "default-forgejo", requests: 5, rps: 0.02, error5xxPct: 0, p95Ms: 3100 },
+      ],
+    };
+    evaluateRules(highVol, cfg, db, hysteresis, 200_000);
+    res = evaluateRules(highVol, cfg, db, hysteresis, 270_000);
+    const issue = res.activeIssues.find((i) => i.id === "net:traefik:p95");
+    expect(issue).toBeDefined();
+    expect(issue?.detail).toContain("default-forgejo (3100 ms)");
+    expect(issue?.detail).toContain("default-nginx (2450 ms)");
   });
 
   it("ignores historical lifetime pod restarts and old OOMKilled terminations", () => {
