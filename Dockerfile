@@ -19,6 +19,10 @@ RUN npm run build && npm prune --omit=dev
 FROM node:22-alpine AS runner
 WORKDIR /app
 
+LABEL org.opencontainers.image.source="https://github.com/cjd/cluster-dashboard" \
+      org.opencontainers.image.description="K3s cluster, infrastructure, and Home Assistant observability dashboard" \
+      org.opencontainers.image.licenses="GPL-3.0-or-later"
+
 ENV NODE_ENV=production \
     PORT=8080 \
     DATA_DIR=/data
