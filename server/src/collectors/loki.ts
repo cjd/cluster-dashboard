@@ -9,6 +9,10 @@ import type { DashboardStore } from "../store.js";
 
 const SAFE_LABEL_RE = /^[a-zA-Z0-9._-]+$/;
 
+export function isSafeLokiLabel(val: string | undefined): boolean {
+  return Boolean(val && SAFE_LABEL_RE.test(val));
+}
+
 export const POD_ERROR_FILTER =
   '!= "caller=metrics.go" != "caller=engine.go" != "caller=roundtrip.go" |~ "(?i)\\\\b(error|fatal|panic|critical)\\\\b"';
 export const BACKUP_ERROR_FILTER =
@@ -18,8 +22,8 @@ export const DDNS_ERROR_FILTER = '|~ "(?i)(error|fail|unauthorized|timeout)"';
 export const POD_ERROR_LOGQL = `{job="podlogs"} ${POD_ERROR_FILTER}`;
 
 function sanitizeLabel(val: string | undefined): string {
-  if (!val || !SAFE_LABEL_RE.test(val)) return "";
-  return val;
+  if (!isSafeLokiLabel(val)) return "";
+  return val as string;
 }
 
 function aggregatePodStreams(res: LokiQueryResult): LokiErrorBucket[] {
@@ -68,6 +72,7 @@ export class LokiCollector {
   private readonly store: DashboardStore;
   private readonly getConfig: () => AppConfig;
   private timer: NodeJS.Timeout | null = null;
+  private pollInFlight = false;
 
   constructor(store: DashboardStore, getConfig: () => AppConfig) {
     this.store = store;
@@ -111,6 +116,8 @@ export class LokiCollector {
   }
 
   async poll(): Promise<void> {
+    if (this.pollInFlight) return;
+    this.pollInFlight = true;
     const start = Date.now();
     const emptyRes: LokiQueryResult = { status: "success", data: { result: [] } };
     try {
@@ -204,6 +211,8 @@ export class LokiCollector {
         Date.now() - start,
         err instanceof Error ? err.message : String(err)
       );
+    } finally {
+      this.pollInFlight = false;
     }
   }
 
@@ -219,6 +228,7 @@ export class LokiCollector {
     limit?: number;
   }): Promise<LogLine[]> {
     const selectors: string[] = [];
+    let hasTarget = false;
     if (opts.type === "pod") {
       selectors.push('job="podlogs"');
       const ns = sanitizeLabel(opts.namespace);
@@ -227,6 +237,7 @@ export class LokiCollector {
       if (ns) selectors.push(`namespace="${ns}"`);
       if (pod) selectors.push(`pod="${pod}"`);
       if (container) selectors.push(`container="${container}"`);
+      hasTarget = Boolean(ns || pod);
     } else {
       selectors.push('job="systemd-journal"');
       const host = sanitizeLabel(opts.host);
@@ -236,6 +247,11 @@ export class LokiCollector {
       if (opts.filter === "errors") {
         selectors.push('level=~"emerg|alert|critical|error"');
       }
+      hasTarget = Boolean(host || unit);
+    }
+
+    if (!hasTarget) {
+      throw new Error("At least one valid target selector is required");
     }
 
     let logql = `{${selectors.join(", ")}}`;
@@ -252,18 +268,26 @@ export class LokiCollector {
     }
 
     const minutesBack = Math.max(15, Math.min(180, opts.minutes || 60));
-    const limit = Math.max(10, Math.min(300, opts.limit || 100));
+    const parsedLimit =
+      opts.limit !== undefined && Number.isFinite(opts.limit) ? opts.limit : 100;
+    const limit = Math.max(10, Math.min(300, Math.floor(parsedLimit)));
     const res = await this.queryRange(logql, minutesBack, limit);
     const lines: LogLine[] = [];
     for (const stream of res.data?.result || []) {
       const level = stream.stream?.level;
       for (const [nsStr, text] of stream.values || []) {
-        const ms = Number(BigInt(nsStr) / 1_000_000n);
-        lines.push({
-          ts: new Date(ms).toISOString(),
-          line: text,
-          level,
-        });
+        try {
+          const ms = Number(BigInt(nsStr) / 1_000_000n);
+          if (!Number.isFinite(ms)) continue;
+          const iso = new Date(ms).toISOString();
+          lines.push({
+            ts: iso,
+            line: text,
+            level,
+          });
+        } catch {
+          // skip malformed Loki timestamp
+        }
       }
     }
     lines.sort((a, b) => b.ts.localeCompare(a.ts));

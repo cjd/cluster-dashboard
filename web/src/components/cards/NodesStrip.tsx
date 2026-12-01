@@ -1,3 +1,4 @@
+import { memo, useMemo } from "react";
 import type {
   HistorySeries,
   Issue,
@@ -42,13 +43,16 @@ function Sparkline({ values, color }: { values: number[]; color: string }) {
   );
 }
 
-export function NodesStrip({
+export const NodesStrip = memo(function NodesStrip({
   nodes,
   issues,
   historySeries,
   onSelectNode,
 }: Props) {
-  const histByNode = new Map((historySeries || []).map((s) => [s.node, s]));
+  const histByNode = useMemo(
+    () => new Map((historySeries || []).map((s) => [s.node, s])),
+    [historySeries]
+  );
 
   return (
     <section>
@@ -183,4 +187,4 @@ export function NodesStrip({
       </div>
     </section>
   );
-}
+});

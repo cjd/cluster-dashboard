@@ -33,24 +33,36 @@ export class NtfyDispatcher {
         continue;
       }
 
+      const priority = issue.severity === "critical" ? 5 : 4;
+      const tags =
+        issue.severity === "critical"
+          ? ["rotating_light", "kubernetes"]
+          : ["warning"];
+
+      const message = `${issue.source}: ${issue.detail}${issue.metric ? ` (${issue.metric})` : ""}`;
+      const payload: Record<string, unknown> = {
+        topic: cfg.topic,
+        title: `[${issue.severity.toUpperCase()}] ${issue.title}`,
+        message,
+        priority,
+        tags,
+      };
+      if (issue.deepLink) {
+        payload.click = issue.deepLink;
+      }
+
       const headers: Record<string, string> = {
-        Title: `[${issue.severity.toUpperCase()}] ${issue.title}`,
-        Priority: issue.severity === "critical" ? "urgent" : "high",
-        Tags: issue.severity === "critical" ? "rotating_light,kubernetes" : "warning",
+        "Content-Type": "application/json",
       };
       if (cfg.token) {
         headers.Authorization = `Bearer ${cfg.token}`;
       }
-      if (issue.deepLink) {
-        headers.Click = issue.deepLink;
-      }
 
-      const body = `${issue.source}: ${issue.detail}${issue.metric ? ` (${issue.metric})` : ""}`;
       try {
-        const res = await fetch(`${cfg.url}/${encodeURIComponent(cfg.topic)}`, {
+        const res = await fetch(cfg.url.replace(/\/+$/, ""), {
           method: "POST",
           headers,
-          body,
+          body: JSON.stringify(payload),
           signal: AbortSignal.timeout(4000),
         });
         if (res.ok) {

@@ -20,13 +20,6 @@ export function useDashboardStream() {
       })
       .catch(() => null);
 
-    fetch("/api/snapshot")
-      .then((r) => r.json())
-      .then((snap: DashboardSnapshot) => {
-        if (active) setSnapshot((prev) => prev ?? snap);
-      })
-      .catch(() => null);
-
     const es = new EventSource("/api/stream");
     es.onopen = () => {
       if (active) setStreamStatus("live");

@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import type { ServerResponse } from "node:http";
 import { fileURLToPath } from "node:url";
 import Fastify, { type FastifyInstance } from "fastify";
 import fastifyStatic from "@fastify/static";
@@ -15,7 +16,7 @@ import { resolveUserContext } from "./auth.js";
 import { DashboardStore } from "./store.js";
 import { KubernetesCollector } from "./collectors/k8s.js";
 import { InfluxCollector } from "./collectors/influx.js";
-import { LokiCollector } from "./collectors/loki.js";
+import { isSafeLokiLabel, LokiCollector } from "./collectors/loki.js";
 import { HomeAssistantCollector } from "./collectors/homeassistant.js";
 import { HaEcosystemCollector } from "./collectors/ha-ecosystem.js";
 import { StorageCollector } from "./collectors/storage.js";
@@ -102,8 +103,46 @@ export async function createApp(opts?: {
     ]);
   };
 
+  const MAX_SSE_CLIENTS = 50;
   const app = Fastify({ logger: false });
   const startedAt = Date.now();
+  const sseClients = new Set<ServerResponse>();
+
+  app.addHook("onSend", async (_req, reply, payload) => {
+    reply.header("X-Content-Type-Options", "nosniff");
+    reply.header("X-Frame-Options", "SAMEORIGIN");
+    reply.header("Referrer-Policy", "same-origin");
+    reply.header("Permissions-Policy", "camera=(), microphone=(), geolocation=()");
+    reply.header(
+      "Content-Security-Policy",
+      "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; font-src 'self' data:; frame-ancestors 'self'; base-uri 'self'; form-action 'self'"
+    );
+    return payload;
+  });
+
+  const onStoreUpdate = (snap: DashboardSnapshot) => {
+    if (sseClients.size === 0) return;
+    const frame = `event: update\ndata: ${JSON.stringify(snap)}\n\n`;
+    for (const client of sseClients) {
+      try {
+        client.write(frame);
+      } catch {
+        sseClients.delete(client);
+      }
+    }
+  };
+  store.on("update", onStoreUpdate);
+
+  const sseHeartbeat = setInterval(() => {
+    for (const client of sseClients) {
+      try {
+        client.write(": keepalive\n\n");
+      } catch {
+        sseClients.delete(client);
+      }
+    }
+  }, 20_000);
+  sseHeartbeat.unref?.();
 
   app.get("/healthz", async () => {
     const snap = store.getSnapshot();
@@ -125,32 +164,32 @@ export async function createApp(opts?: {
   });
 
   app.get("/api/stream", async (req, reply) => {
+    if (sseClients.size >= MAX_SSE_CLIENTS) {
+      reply.code(503);
+      return { error: "Too many active SSE streams" };
+    }
+
     reply.raw.writeHead(200, {
       "Content-Type": "text/event-stream; charset=utf-8",
       "Cache-Control": "no-cache, no-transform",
       Connection: "keep-alive",
       "X-Accel-Buffering": "no",
+      "X-Content-Type-Options": "nosniff",
     });
 
-    const writeEvent = (event: string, data: DashboardSnapshot) => {
-      reply.raw.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+    const raw = reply.raw;
+    sseClients.add(raw);
+    try {
+      raw.write(`event: snapshot\ndata: ${JSON.stringify(store.getSnapshot())}\n\n`);
+    } catch {
+      sseClients.delete(raw);
+    }
+
+    const cleanup = () => {
+      sseClients.delete(raw);
     };
-
-    writeEvent("snapshot", store.getSnapshot());
-
-    const onUpdate = (snap: DashboardSnapshot) => {
-      writeEvent("update", snap);
-    };
-    store.on("update", onUpdate);
-
-    const heartbeat = setInterval(() => {
-      reply.raw.write(": keepalive\n\n");
-    }, 20_000);
-
-    req.raw.on("close", () => {
-      clearInterval(heartbeat);
-      store.off("update", onUpdate);
-    });
+    req.raw.on("close", cleanup);
+    raw.on("error", cleanup);
 
     return reply;
   });
@@ -240,6 +279,21 @@ export async function createApp(opts?: {
       } satisfies LogsResponse;
     }
 
+    const hasValidSelector =
+      type === "pod"
+        ? isSafeLokiLabel(q.namespace) || isSafeLokiLabel(q.pod)
+        : isSafeLokiLabel(q.host) || isSafeLokiLabel(q.unit);
+    if (!hasValidSelector) {
+      reply.code(400);
+      return { error: "At least one valid target selector is required" };
+    }
+
+    const parsedLimit = q.limit !== undefined ? Number(q.limit) : undefined;
+    const limit =
+      parsedLimit !== undefined && Number.isFinite(parsedLimit)
+        ? Math.max(10, Math.min(300, Math.floor(parsedLimit)))
+        : 100;
+
     if (mockSim) {
       return {
         type,
@@ -263,7 +317,7 @@ export async function createApp(opts?: {
         unit: q.unit,
         filter,
         minutes,
-        limit: q.limit ? Number(q.limit) : 100,
+        limit,
       });
       return { type, target, lines } satisfies LogsResponse;
     } catch (err) {
@@ -274,13 +328,18 @@ export async function createApp(opts?: {
 
   app.get("/api/audit", async (req) => {
     const q = (req.query || {}) as { limit?: string };
-    return { entries: db.getAuditLogs(q.limit ? Number(q.limit) : 100) };
+    const parsedLimit = q.limit !== undefined ? Number(q.limit) : 100;
+    return {
+      entries: db.getAuditLogs(Number.isFinite(parsedLimit) ? parsedLimit : 100),
+    };
   });
 
   app.get("/api/history", async (req) => {
     const q = (req.query || {}) as { limit?: string };
+    const parsedLimit = q.limit !== undefined ? Number(q.limit) : 100;
+    const limit = Number.isFinite(parsedLimit) ? parsedLimit : 100;
     return {
-      issues: db.getIssueHistory(q.limit ? Number(q.limit) : 100),
+      issues: db.getIssueHistory(limit),
       ignores: db.getHaIgnores(),
     };
   });
@@ -312,6 +371,16 @@ export async function createApp(opts?: {
   }
 
   const stop = async () => {
+    clearInterval(sseHeartbeat);
+    store.off("update", onStoreUpdate);
+    for (const client of sseClients) {
+      try {
+        client.end();
+      } catch {
+        // ignore
+      }
+    }
+    sseClients.clear();
     unwatchConfig();
     mockSim?.stop();
     k8sCollector?.stop();

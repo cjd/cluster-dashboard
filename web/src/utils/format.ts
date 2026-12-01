@@ -66,13 +66,29 @@ export function severityBadgeClass(sev: Severity): string {
   return "bg-sky-500/20 text-sky-300 border-sky-500/40";
 }
 
+export function safeExternalUrl(url: string | undefined): string | null {
+  if (!url) return null;
+  try {
+    const parsed = new URL(url);
+    if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+      return url;
+    }
+  } catch {
+    // invalid URL
+  }
+  return null;
+}
+
 export async function postAction(
   endpoint: string,
   payload: Record<string, unknown> = {}
 ): Promise<ActionResult> {
   const res = await fetch(endpoint, {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: {
+      "Content-Type": "application/json",
+      "X-Cluster-Pulse-Action": "1",
+    },
     body: JSON.stringify(payload),
   });
   const data = (await res.json().catch(() => ({}))) as Partial<ActionResult> & {

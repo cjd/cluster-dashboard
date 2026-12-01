@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   ChevronDown,
   ChevronRight,
@@ -26,6 +26,7 @@ import {
   formatBytes,
   formatRelativeTime,
   formatUptime,
+  safeExternalUrl,
   severityBadgeClass,
 } from "../utils/format";
 
@@ -121,6 +122,7 @@ export function Drawer({
   const [expandedHaGroups, setExpandedHaGroups] = useState<Set<string>>(new Set());
   const [showIgnoredHa, setShowIgnoredHa] = useState(false);
   const [issueLogErrorsOnly, setIssueLogErrorsOnly] = useState(true);
+  const loadSeqRef = useRef(0);
 
   const toggleHaGroup = (groupKey: string) => {
     setExpandedHaGroups((prev) => {
@@ -135,17 +137,19 @@ export function Drawer({
     current: DrawerTarget,
     errorsOnly = issueLogErrorsOnly
   ) => {
+    const seq = ++loadSeqRef.current;
+    const isStale = () => seq !== loadSeqRef.current;
     setLogs([]);
     setLogsError(null);
     if (current.kind === "node") {
       setLogsLoading(true);
       try {
         const res = await fetchLogsApi({ type: "systemd", host: current.nodeName, limit: 80 });
-        setLogs(res.lines);
+        if (!isStale()) setLogs(res.lines);
       } catch (err) {
-        setLogsError(err instanceof Error ? err.message : String(err));
+        if (!isStale()) setLogsError(err instanceof Error ? err.message : String(err));
       } finally {
-        setLogsLoading(false);
+        if (!isStale()) setLogsLoading(false);
       }
     } else if (current.kind === "pod") {
       setLogsLoading(true);
@@ -156,21 +160,21 @@ export function Drawer({
           pod: current.podName,
           limit: 100,
         });
-        setLogs(res.lines);
+        if (!isStale()) setLogs(res.lines);
       } catch (err) {
-        setLogsError(err instanceof Error ? err.message : String(err));
+        if (!isStale()) setLogsError(err instanceof Error ? err.message : String(err));
       } finally {
-        setLogsLoading(false);
+        if (!isStale()) setLogsLoading(false);
       }
     } else if (current.kind === "logs" && current.event.logQuery) {
       setLogsLoading(true);
       try {
         const res = await fetchLogsApi({ ...current.event.logQuery, limit: 100 });
-        setLogs(res.lines);
+        if (!isStale()) setLogs(res.lines);
       } catch (err) {
-        setLogsError(err instanceof Error ? err.message : String(err));
+        if (!isStale()) setLogsError(err instanceof Error ? err.message : String(err));
       } finally {
-        setLogsLoading(false);
+        if (!isStale()) setLogsLoading(false);
       }
     } else if (current.kind === "issue" && current.issue.logQuery) {
       const lq = current.issue.logQuery;
@@ -181,28 +185,30 @@ export function Drawer({
           filter: errorsOnly ? lq.filter : undefined,
           limit: 100,
         });
-        setLogs(res.lines);
+        if (!isStale()) setLogs(res.lines);
       } catch (err) {
-        setLogsError(err instanceof Error ? err.message : String(err));
+        if (!isStale()) setLogsError(err instanceof Error ? err.message : String(err));
       } finally {
-        setLogsLoading(false);
+        if (!isStale()) setLogsLoading(false);
       }
     } else if (current.kind === "ha") {
       try {
         const hist = await fetchIssueHistoryApi();
-        setHistoryData(hist);
+        if (!isStale()) setHistoryData(hist);
       } catch {
         // ignore
       }
     } else if (current.kind === "audit") {
       try {
-        setAuditEntries(await fetchAuditApi());
+        const entries = await fetchAuditApi();
+        if (!isStale()) setAuditEntries(entries);
       } catch {
         // ignore
       }
     } else if (current.kind === "history") {
       try {
-        setHistoryData(await fetchIssueHistoryApi());
+        const hist = await fetchIssueHistoryApi();
+        if (!isStale()) setHistoryData(hist);
       } catch {
         // ignore
       }
@@ -231,7 +237,10 @@ export function Drawer({
               {target.kind === "pod" && `${target.namespace}/${target.podName}`}
               {target.kind === "longhorn" && `Volume: ${target.volumeName}`}
               {target.kind === "ha" && "Home Assistant Management"}
-              {target.kind === "issue" && target.issue.title}
+              {target.kind === "issue" &&
+                (snapshot.issues.find((i) => i.id === target.issue.id)?.title ||
+                  snapshot.snoozedIssues.find((i) => i.id === target.issue.id)?.title ||
+                  target.issue.title)}
               {target.kind === "logs" && `Logs: ${target.event.source}`}
               {target.kind === "audit" && "Admin Action Audit Log"}
               {target.kind === "history" && "Issue History"}
@@ -568,47 +577,62 @@ export function Drawer({
                   </div>
                 </div>
 
-                {isAdmin && (
-                  <div className="flex flex-wrap gap-2">
-                    <button
-                      onClick={() =>
-                        onTriggerAction(
-                          actionHintToPending({
-                            type: "longhorn.volume.rebuild",
-                            label: "Rebuild Replicas",
-                            target: { volume: vol.name },
-                          })
-                        )
-                      }
-                      className="rounded-lg border border-cyan-500/40 bg-cyan-500/15 px-3 py-1.5 text-xs font-medium text-cyan-300 hover:bg-cyan-500/25"
-                    >
-                      Rebuild Failed Replicas
-                    </button>
-                    <button
-                      onClick={() =>
-                        onTriggerAction(
-                          actionHintToPending({
-                            type: "longhorn.volume.salvage",
-                            label: "Salvage Volume",
-                            target: { volume: vol.name },
-                          })
-                        )
-                      }
-                      className="rounded-lg border border-rose-500/40 bg-rose-500/15 px-3 py-1.5 text-xs font-medium text-rose-300 hover:bg-rose-500/25"
-                    >
-                      Salvage Volume
-                    </button>
-                  </div>
-                )}
+                {isAdmin && (() => {
+                  const canRebuild = vol.state === "attached" && vol.replicasHealthy > 0;
+                  return (
+                    <div className="flex flex-wrap gap-2">
+                      <button
+                        disabled={!canRebuild}
+                        title={
+                          canRebuild
+                            ? "Remove failed replicas so Longhorn schedules rebuilds"
+                            : "Volume must be attached with at least 1 healthy replica to rebuild"
+                        }
+                        onClick={() =>
+                          onTriggerAction(
+                            actionHintToPending({
+                              type: "longhorn.volume.rebuild",
+                              label: "Rebuild Replicas",
+                              target: { volume: vol.name },
+                            })
+                          )
+                        }
+                        className="rounded-lg border border-cyan-500/40 bg-cyan-500/15 px-3 py-1.5 text-xs font-medium text-cyan-300 hover:bg-cyan-500/25 disabled:cursor-not-allowed disabled:opacity-40"
+                      >
+                        Rebuild Failed Replicas
+                      </button>
+                      <button
+                        onClick={() =>
+                          onTriggerAction(
+                            actionHintToPending({
+                              type: "longhorn.volume.salvage",
+                              label: "Salvage Volume",
+                              target: { volume: vol.name },
+                            })
+                          )
+                        }
+                        className="rounded-lg border border-rose-500/40 bg-rose-500/15 px-3 py-1.5 text-xs font-medium text-rose-300 hover:bg-rose-500/25"
+                      >
+                        Salvage Volume
+                      </button>
+                    </div>
+                  );
+                })()}
 
-                <a
-                  href={snapshot.deepLinks.longhorn}
-                  target="_blank"
-                  rel="noreferrer"
-                  className="inline-flex items-center gap-1.5 text-xs text-cyan-400 hover:underline"
-                >
-                  Open Longhorn UI <ExternalLink className="h-3.5 w-3.5" />
-                </a>
+                {(() => {
+                  const safeLonghorn = safeExternalUrl(snapshot.deepLinks.longhorn);
+                  if (!safeLonghorn) return null;
+                  return (
+                    <a
+                      href={safeLonghorn}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1.5 text-xs text-cyan-400 hover:underline"
+                    >
+                      Open Longhorn UI <ExternalLink className="h-3.5 w-3.5" />
+                    </a>
+                  );
+                })()}
               </>
             );
           })()}
@@ -928,109 +952,116 @@ export function Drawer({
             );
           })()}
 
-          {target.kind === "issue" && (
-            <>
-              <div className="rounded-lg border border-slate-800 bg-slate-950 p-4">
-                <div className="flex items-center gap-2">
-                  <span
-                    className={`rounded border px-2 py-0.5 font-mono text-xs font-bold uppercase ${severityBadgeClass(target.issue.severity)}`}
-                  >
-                    {target.issue.severity}
-                  </span>
-                  <span className="font-mono text-xs text-slate-400">
-                    {target.issue.source}
-                  </span>
-                </div>
-                <p className="mt-2 text-sm text-slate-200">{target.issue.detail}</p>
-                <div className="mt-3 font-mono text-xs text-slate-400">
-                  First seen: {formatRelativeTime(target.issue.firstSeen)} · Last seen:{" "}
-                  {formatRelativeTime(target.issue.lastSeen)}
-                </div>
-              </div>
-
-              {target.issue.groupedChildren && target.issue.groupedChildren.length > 0 && (
-                <div>
-                  <h4 className="mb-1.5 text-xs font-semibold uppercase text-slate-400">
-                    Grouped Downstream Alerts ({target.issue.groupedChildren.length})
-                  </h4>
-                  <div className="space-y-1.5">
-                    {target.issue.groupedChildren.map((child) => (
-                      <div
-                        key={child.id}
-                        className="rounded-lg border border-slate-800 bg-slate-950 px-3 py-2 text-xs"
-                      >
-                        <div className="flex items-center justify-between gap-2 font-mono">
-                          <span className="font-semibold text-slate-200">{child.title}</span>
-                          <span className="text-[10px] uppercase text-slate-400">
-                            {child.severity} · {child.source}
-                          </span>
-                        </div>
-                        {child.detail && (
-                          <div className="mt-0.5 text-[11px] text-slate-400">
-                            {child.detail}
-                          </div>
-                        )}
-                      </div>
-                    ))}
+          {target.kind === "issue" && (() => {
+            const liveIssue =
+              snapshot.issues.find((i) => i.id === target.issue.id) ||
+              snapshot.snoozedIssues.find((i) => i.id === target.issue.id) ||
+              target.issue;
+            const safeIssueLink = safeExternalUrl(liveIssue.deepLink);
+            return (
+              <>
+                <div className="rounded-lg border border-slate-800 bg-slate-950 p-4">
+                  <div className="flex items-center gap-2">
+                    <span
+                      className={`rounded border px-2 py-0.5 font-mono text-xs font-bold uppercase ${severityBadgeClass(liveIssue.severity)}`}
+                    >
+                      {liveIssue.severity}
+                    </span>
+                    <span className="font-mono text-xs text-slate-400">
+                      {liveIssue.source}
+                    </span>
+                  </div>
+                  <p className="mt-2 text-sm text-slate-200">{liveIssue.detail}</p>
+                  <div className="mt-3 font-mono text-xs text-slate-400">
+                    First seen: {formatRelativeTime(liveIssue.firstSeen)} · Last seen:{" "}
+                    {formatRelativeTime(liveIssue.lastSeen)}
                   </div>
                 </div>
-              )}
 
-              <div className="flex flex-wrap gap-2">
-                {isAdmin && target.issue.actionHint && (
-                  <button
-                    onClick={() => onTriggerAction(actionHintToPending(target.issue.actionHint!))}
-                    className="flex items-center gap-1.5 rounded-lg bg-cyan-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-cyan-500"
-                  >
-                    <Wrench className="h-3.5 w-3.5" /> {target.issue.actionHint.label}
-                  </button>
-                )}
-                {target.issue.deepLink && (
-                  <a
-                    href={target.issue.deepLink}
-                    target="_blank"
-                    rel="noreferrer"
-                    className="flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-800 px-3 py-1.5 text-xs text-slate-200 hover:bg-slate-700"
-                  >
-                    {target.issue.deepLink.includes("/explore")
-                      ? "Open in Grafana Explore"
-                      : target.issue.deepLink.startsWith(snapshot.deepLinks.grafana)
-                        ? "Open in Grafana"
-                        : "Open Source"}{" "}
-                    <ExternalLink className="h-3.5 w-3.5" />
-                  </a>
-                )}
-              </div>
-
-              {target.issue.logQuery && (
-                <div className="space-y-2">
-                  {target.issue.logQuery.filter && (
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-xs text-slate-400">
-                        Source logs ({issueLogErrorsOnly ? "matching errors" : "all lines"})
-                      </span>
-                      <button
-                        onClick={() => {
-                          const next = !issueLogErrorsOnly;
-                          setIssueLogErrorsOnly(next);
-                          void loadTargetData(target, next);
-                        }}
-                        className="rounded bg-slate-800 px-2 py-0.5 text-[11px] text-slate-300 hover:bg-slate-700"
-                      >
-                        {issueLogErrorsOnly ? "Show all logs" : "Show matching error lines"}
-                      </button>
+                {liveIssue.groupedChildren && liveIssue.groupedChildren.length > 0 && (
+                  <div>
+                    <h4 className="mb-1.5 text-xs font-semibold uppercase text-slate-400">
+                      Grouped Downstream Alerts ({liveIssue.groupedChildren.length})
+                    </h4>
+                    <div className="space-y-1.5">
+                      {liveIssue.groupedChildren.map((child) => (
+                        <div
+                          key={child.id}
+                          className="rounded-lg border border-slate-800 bg-slate-950 px-3 py-2 text-xs"
+                        >
+                          <div className="flex items-center justify-between gap-2 font-mono">
+                            <span className="font-semibold text-slate-200">{child.title}</span>
+                            <span className="text-[10px] uppercase text-slate-400">
+                              {child.severity} · {child.source}
+                            </span>
+                          </div>
+                          {child.detail && (
+                            <div className="mt-0.5 text-[11px] text-slate-400">
+                              {child.detail}
+                            </div>
+                          )}
+                        </div>
+                      ))}
                     </div>
+                  </div>
+                )}
+
+                <div className="flex flex-wrap gap-2">
+                  {isAdmin && liveIssue.actionHint && (
+                    <button
+                      onClick={() => onTriggerAction(actionHintToPending(liveIssue.actionHint!))}
+                      className="flex items-center gap-1.5 rounded-lg bg-cyan-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-cyan-500"
+                    >
+                      <Wrench className="h-3.5 w-3.5" /> {liveIssue.actionHint.label}
+                    </button>
                   )}
-                  <LogViewer
-                    lines={logs}
-                    loading={logsLoading}
-                    error={logsError}
-                    onReload={() => void loadTargetData(target, issueLogErrorsOnly)}
-                  />
+                  {safeIssueLink && (
+                    <a
+                      href={safeIssueLink}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-800 px-3 py-1.5 text-xs text-slate-200 hover:bg-slate-700"
+                    >
+                      {safeIssueLink.includes("/explore")
+                        ? "Open in Grafana Explore"
+                        : safeIssueLink.startsWith(snapshot.deepLinks.grafana)
+                          ? "Open in Grafana"
+                          : "Open Source"}{" "}
+                      <ExternalLink className="h-3.5 w-3.5" />
+                    </a>
+                  )}
                 </div>
-              )}
-            </>
-          )}
+
+                {liveIssue.logQuery && (
+                  <div className="space-y-2">
+                    {liveIssue.logQuery.filter && (
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-xs text-slate-400">
+                          Source logs ({issueLogErrorsOnly ? "matching errors" : "all lines"})
+                        </span>
+                        <button
+                          onClick={() => {
+                            const next = !issueLogErrorsOnly;
+                            setIssueLogErrorsOnly(next);
+                            void loadTargetData(target, next);
+                          }}
+                          className="rounded bg-slate-800 px-2 py-0.5 text-[11px] text-slate-300 hover:bg-slate-700"
+                        >
+                          {issueLogErrorsOnly ? "Show all logs" : "Show matching error lines"}
+                        </button>
+                      </div>
+                    )}
+                    <LogViewer
+                      lines={logs}
+                      loading={logsLoading}
+                      error={logsError}
+                      onReload={() => void loadTargetData(target, issueLogErrorsOnly)}
+                    />
+                  </div>
+                )}
+              </>
+            );
+          })()}
 
           {target.kind === "logs" && (
             <>

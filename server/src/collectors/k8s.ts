@@ -160,13 +160,15 @@ export class KubernetesCollector {
   readonly metricsApi: k8s.Metrics;
   private readonly store: DashboardStore;
   private readonly getConfig?: () => AppConfig;
-  private readonly watchControllers: AbortController[] = [];
+  private readonly watchControllers = new Map<string, AbortController>();
   private readonly restartHistory = new Map<
     string,
     Array<{ ts: number; restarts: number }>
   >();
   private syncTimer: NodeJS.Timeout | null = null;
   private debounceTimer: NodeJS.Timeout | null = null;
+  private syncInFlight = false;
+  private syncPending = false;
   private stopped = false;
 
   constructor(store: DashboardStore, getConfig?: () => AppConfig) {
@@ -200,10 +202,10 @@ export class KubernetesCollector {
     this.stopped = true;
     if (this.syncTimer) clearInterval(this.syncTimer);
     if (this.debounceTimer) clearTimeout(this.debounceTimer);
-    for (const ctrl of this.watchControllers) {
+    for (const ctrl of this.watchControllers.values()) {
       ctrl.abort();
     }
-    this.watchControllers.length = 0;
+    this.watchControllers.clear();
   }
 
   private scheduleSync(): void {
@@ -219,6 +221,8 @@ export class KubernetesCollector {
     const watch = new k8s.Watch(this.kc);
     const run = async () => {
       if (this.stopped) return;
+      this.watchControllers.get(path)?.abort();
+      this.watchControllers.delete(path);
       try {
         const ctrl = await watch.watch(
           path,
@@ -227,12 +231,19 @@ export class KubernetesCollector {
             this.scheduleSync();
           },
           () => {
+            if (this.watchControllers.get(path) === ctrl) {
+              this.watchControllers.delete(path);
+            }
             if (!this.stopped) {
               setTimeout(() => void run(), 5000).unref?.();
             }
           }
         );
-        this.watchControllers.push(ctrl);
+        if (this.stopped) {
+          ctrl.abort();
+          return;
+        }
+        this.watchControllers.set(path, ctrl);
       } catch {
         if (!this.stopped) {
           setTimeout(() => void run(), 10_000).unref?.();
@@ -243,6 +254,11 @@ export class KubernetesCollector {
   }
 
   async syncAll(): Promise<void> {
+    if (this.syncInFlight) {
+      this.syncPending = true;
+      return;
+    }
+    this.syncInFlight = true;
     const start = Date.now();
     try {
       const [
@@ -662,24 +678,17 @@ export class KubernetesCollector {
         pvcMounts,
         longhornVolumes: longhornData.volumes,
         longhornNodeDisks: longhornData.nodeDisks,
+        ...(longhornData.totalBytes > 0
+          ? {
+              longhornCapacityPct: Number(
+                ((longhornData.usedBytes / longhornData.totalBytes) * 100).toFixed(1)
+              ),
+              longhornUsedBytes: longhornData.usedBytes,
+              longhornTotalBytes: longhornData.totalBytes,
+            }
+          : {}),
         volsyncBackups,
       });
-
-      if (longhornData.totalBytes > 0) {
-        this.store.setStorageState({
-          longhornVolumes: longhornData.volumes,
-          longhornNodeDisks: longhornData.nodeDisks,
-          longhornCapacityPct: Number(
-            ((longhornData.usedBytes / longhornData.totalBytes) * 100).toFixed(1)
-          ),
-          longhornUsedBytes: longhornData.usedBytes,
-          longhornTotalBytes: longhornData.totalBytes,
-        });
-      } else if (longhornData.nodeDisks.length > 0) {
-        this.store.setStorageState({
-          longhornNodeDisks: longhornData.nodeDisks,
-        });
-      }
 
       this.store.recordCollectorResult(
         "kubernetes",
@@ -695,6 +704,12 @@ export class KubernetesCollector {
         Date.now() - start,
         err instanceof Error ? err.message : String(err)
       );
+    } finally {
+      this.syncInFlight = false;
+      if (this.syncPending) {
+        this.syncPending = false;
+        this.scheduleSync();
+      }
     }
   }
 

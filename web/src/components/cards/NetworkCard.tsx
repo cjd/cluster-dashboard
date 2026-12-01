@@ -1,3 +1,4 @@
+import { memo, useMemo } from "react";
 import { ExternalLink, Globe, Shield } from "lucide-react";
 import type { DashboardSnapshot } from "@cluster-dashboard/shared";
 
@@ -5,14 +6,18 @@ interface Props {
   snapshot: DashboardSnapshot;
 }
 
-export function NetworkCard({ snapshot }: Props) {
+export const NetworkCard = memo(function NetworkCard({ snapshot }: Props) {
   const { unifi, traefik, crowdsec, coredns, probes = [], netalertx } = snapshot.network;
-  const maxChanUtil = unifi.aps?.reduce<number | null>(
-    (mx, ap) =>
-      ap.maxChannelUtilPct !== null
-        ? Math.max(mx ?? 0, ap.maxChannelUtilPct)
-        : mx,
-    null
+  const maxChanUtil = useMemo(
+    () =>
+      unifi.aps?.reduce<number | null>(
+        (mx, ap) =>
+          ap.maxChannelUtilPct !== null
+            ? Math.max(mx ?? 0, ap.maxChannelUtilPct)
+            : mx,
+        null
+      ),
+    [unifi.aps]
   );
 
   return (
@@ -184,4 +189,4 @@ export function NetworkCard({ snapshot }: Props) {
       )}
     </div>
   );
-}
+});

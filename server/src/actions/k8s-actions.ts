@@ -104,17 +104,35 @@ export async function triggerCronJobAction(
     namespace,
   });
   const suffix = Date.now().toString(36).slice(-6);
-  const jobName = `${name.slice(0, 48)}-manual-${suffix}`;
+  const baseName = name.slice(0, 48).replace(/[.-]+$/, "") || "job";
+  const jobName = `${baseName}-manual-${suffix}`;
 
+  const ownerRef: k8s.V1OwnerReference[] = cronJob.metadata?.uid
+    ? [
+        {
+          apiVersion: "batch/v1",
+          kind: "CronJob",
+          name,
+          uid: cronJob.metadata.uid,
+          controller: true,
+          blockOwnerDeletion: true,
+        },
+      ]
+    : [];
+
+  const templateMeta = cronJob.spec?.jobTemplate.metadata;
   const job: k8s.V1Job = {
     apiVersion: "batch/v1",
     kind: "Job",
     metadata: {
       name: jobName,
       namespace,
+      ...(templateMeta?.labels ? { labels: templateMeta.labels } : {}),
       annotations: {
+        ...(templateMeta?.annotations || {}),
         "cronjob.kubernetes.io/instantiate": "manual",
       },
+      ...(ownerRef.length > 0 ? { ownerReferences: ownerRef } : {}),
     },
     spec: cronJob.spec?.jobTemplate.spec,
   };

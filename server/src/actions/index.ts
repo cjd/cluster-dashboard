@@ -20,6 +20,7 @@ import {
   haReloadYamlAction,
   haRestartCoreAction,
 } from "./ha-actions.js";
+import { validateIgnorePattern } from "../engine/rules.js";
 
 export interface ActionDependencies {
   getConfig: () => AppConfig;
@@ -212,7 +213,7 @@ export function registerActionRoutes(
     { preHandler: requireAdmin },
     async (req) => {
       const body = (req.body || {}) as {
-        domain?: "all" | "automation" | "script" | "scene" | "core";
+        domain?: string;
       };
       const domain = body.domain || "all";
       return executeAudited(req, "ha.yaml.reload", domain, () =>
@@ -304,6 +305,12 @@ export function registerActionRoutes(
       const pattern = (body.pattern || "").trim();
       if (!pattern) {
         throw Object.assign(new Error("pattern is required"), { statusCode: 400 });
+      }
+      if (!body.remove) {
+        const validation = validateIgnorePattern(pattern);
+        if (!validation.ok) {
+          throw Object.assign(new Error(validation.error), { statusCode: 400 });
+        }
       }
       const user = resolveUserContext(req.headers, deps.getConfig()).user;
       return executeAudited(

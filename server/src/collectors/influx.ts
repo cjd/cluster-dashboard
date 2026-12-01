@@ -396,10 +396,16 @@ export function summarizeTraefikRows(
   };
 }
 
+function escapeFluxString(val: string): string {
+  return val.replace(/\\/g, "\\\\").replace(/"/g, '\\"').replace(/[\r\n]/g, "");
+}
+
 export class InfluxCollector {
   private readonly store: DashboardStore;
   private readonly getConfig: () => AppConfig;
   private timer: NodeJS.Timeout | null = null;
+  private pollInFlight = false;
+  private pollCount = 0;
   private unifiClientHistory: Array<{ ts: number; clients: number }> = [];
   private historyCache = new Map<
     string,
@@ -446,7 +452,11 @@ export class InfluxCollector {
   }
 
   async poll(): Promise<void> {
+    if (this.pollInFlight) return;
+    this.pollInFlight = true;
     const start = Date.now();
+    const runSlow = this.pollCount % 3 === 0;
+    this.pollCount += 1;
     try {
       const [
         nodeMetrics,
@@ -458,9 +468,9 @@ export class InfluxCollector {
         coreDnsState,
       ] = await Promise.all([
         this.pollTelegraf(),
-        this.pollWireGuardPeers().catch(() => null),
-        this.pollZfs().catch(() => null),
-        this.pollPodVolumes().catch(() => null),
+        runSlow ? this.pollWireGuardPeers().catch(() => null) : Promise.resolve(null),
+        runSlow ? this.pollZfs().catch(() => null) : Promise.resolve(null),
+        runSlow ? this.pollPodVolumes().catch(() => null) : Promise.resolve(null),
         this.pollUnifi().catch(() => null),
         this.pollTraefik().catch(() => null),
         this.pollCoreDns().catch(() => null),
@@ -496,6 +506,8 @@ export class InfluxCollector {
         Date.now() - start,
         err instanceof Error ? err.message : String(err)
       );
+    } finally {
+      this.pollInFlight = false;
     }
   }
 
@@ -512,7 +524,7 @@ export class InfluxCollector {
     };
 
     const scalarFlux = `
-from(bucket: "${telegrafBucket}")
+from(bucket: "${escapeFluxString(telegrafBucket)}")
   |> range(start: -5m)
   |> filter(fn: (r) =>
     (r._measurement == "cpu" and r.cpu == "cpu-total" and (r._field == "usage_idle" or r._field == "usage_iowait")) or
@@ -575,7 +587,7 @@ from(bucket: "${telegrafBucket}")
     // Network throughput & packet drops/errors (sum across physical interfaces excluding lo)
     try {
       const netFlux = `
-from(bucket: "${telegrafBucket}")
+from(bucket: "${escapeFluxString(telegrafBucket)}")
   |> range(start: -3m)
   |> filter(fn: (r) => r._measurement == "net" and r.interface != "lo" and (r._field == "bytes_recv" or r._field == "bytes_sent"))
   |> derivative(unit: 1s, nonNegative: true)
@@ -584,7 +596,7 @@ from(bucket: "${telegrafBucket}")
   |> sum()
 `;
       const netErrFlux = `
-from(bucket: "${telegrafBucket}")
+from(bucket: "${escapeFluxString(telegrafBucket)}")
   |> range(start: -3m)
   |> filter(fn: (r) => r._measurement == "net" and r.interface != "lo" and (r._field == "drop_in" or r._field == "drop_out" or r._field == "err_in" or r._field == "err_out"))
   |> derivative(unit: 1m, nonNegative: true)
@@ -626,7 +638,7 @@ from(bucket: "${telegrafBucket}")
   private async pollWireGuardPeers(): Promise<Map<string, number>> {
     const { telegrafBucket } = this.getConfig().influx;
     const flux = `
-from(bucket: "${telegrafBucket}")
+from(bucket: "${escapeFluxString(telegrafBucket)}")
   |> range(start: -15m)
   |> filter(fn: (r) => r._measurement == "wireguard_peer" and (r._field == "allowed_peer_cidr" or r._field == "last_handshake_time_ns"))
   |> last()
@@ -662,7 +674,7 @@ from(bucket: "${telegrafBucket}")
   private async pollZfs(): Promise<ZfsPoolSummary[]> {
     const { telegrafBucket } = this.getConfig().influx;
     const flux = `
-from(bucket: "${telegrafBucket}")
+from(bucket: "${escapeFluxString(telegrafBucket)}")
   |> range(start: -5m)
   |> filter(fn: (r) =>
     (r._measurement == "zfs_pool_health" and (r._field == "state" or r._field == "healthy")) or
@@ -728,7 +740,7 @@ from(bucket: "${telegrafBucket}")
   > {
     const { telegrafBucket } = this.getConfig().influx;
     const flux = `
-from(bucket: "${telegrafBucket}")
+from(bucket: "${escapeFluxString(telegrafBucket)}")
   |> range(start: -5m)
   |> filter(fn: (r) => r._measurement == "kubernetes_pod_volume" and (r._field == "used_bytes" or r._field == "capacity_bytes"))
   |> last()
@@ -753,21 +765,21 @@ from(bucket: "${telegrafBucket}")
   private async pollCoreDns(): Promise<CoreDnsState> {
     const { corednsBucket } = this.getConfig().influx;
     const buildRespFlux = (range: string) => `
-from(bucket: "${corednsBucket}")
+from(bucket: "${escapeFluxString(corednsBucket)}")
   |> ${range}
   |> filter(fn: (r) => r._measurement == "coredns_dns_responses_total" and r._field == "counter")
   |> group(columns: ["rcode"])
   |> max()
 `;
     const buildDurFlux = (range: string) => `
-from(bucket: "${corednsBucket}")
+from(bucket: "${escapeFluxString(corednsBucket)}")
   |> ${range}
   |> filter(fn: (r) => r._measurement == "coredns_dns_request_duration_seconds")
   |> group(columns: ["_field"])
   |> max()
 `;
     const buildHealthFlux = (range: string) => `
-from(bucket: "${corednsBucket}")
+from(bucket: "${escapeFluxString(corednsBucket)}")
   |> ${range}
   |> filter(fn: (r) =>
     r._measurement == "coredns_panics_total" or
@@ -804,7 +816,7 @@ from(bucket: "${corednsBucket}")
   private async pollUnifi(): Promise<NetworkState["unifi"]> {
     const { unifiBucket } = this.getConfig().influx;
     const flux = `
-from(bucket: "${unifiBucket}")
+from(bucket: "${escapeFluxString(unifiBucket)}")
   |> range(start: -5m)
   |> filter(fn: (r) =>
     (r._measurement == "uap" and (r._field == "num_sta" or r._field == "uplink_up")) or
@@ -962,14 +974,14 @@ from(bucket: "${unifiBucket}")
   private async pollTraefik(): Promise<NetworkState["traefik"]> {
     const { traefikBucket } = this.getConfig().influx;
     const reqFlux = `
-from(bucket: "${traefikBucket}")
+from(bucket: "${escapeFluxString(traefikBucket)}")
   |> range(start: -5m)
   |> filter(fn: (r) => r._measurement == "traefik.router.requests.total" and r._field == "count")
   |> group(columns: ["router", "code"])
   |> sum()
 `;
     const durFlux = `
-from(bucket: "${traefikBucket}")
+from(bucket: "${escapeFluxString(traefikBucket)}")
   |> range(start: -5m)
   |> filter(fn: (r) => r._measurement == "traefik.router.request.duration" and r._field == "p95" and r.protocol == "http")
   |> group(columns: ["router"])
@@ -991,7 +1003,7 @@ from(bucket: "${traefikBucket}")
     const window = range === "1h" ? "1m" : range === "6h" ? "5m" : "15m";
     const { telegrafBucket } = this.getConfig().influx;
     const flux = `
-from(bucket: "${telegrafBucket}")
+from(bucket: "${escapeFluxString(telegrafBucket)}")
   |> range(start: -${range})
   |> filter(fn: (r) =>
     (r._measurement == "cpu" and r.cpu == "cpu-total" and r._field == "usage_idle") or

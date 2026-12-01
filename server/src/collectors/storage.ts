@@ -2,10 +2,20 @@ import type { ScrutinyDriveSummary } from "@cluster-dashboard/shared";
 import type { AppConfig } from "../config.js";
 import type { DashboardStore } from "../store.js";
 
+export function classifyScrutinyStatus(
+  rawStatus: number
+): ScrutinyDriveSummary["status"] {
+  // Scrutiny bitmask: 0 = passed, 1 = failed SMART, 2 = failed Scrutiny, 3 = both
+  if (rawStatus === 0) return "passed";
+  if ((rawStatus & 3) !== 0) return "failed";
+  return "warn";
+}
+
 export class StorageCollector {
   private readonly store: DashboardStore;
   private readonly getConfig: () => AppConfig;
   private timer: NodeJS.Timeout | null = null;
+  private pollInFlight = false;
 
   constructor(store: DashboardStore, getConfig: () => AppConfig) {
     this.store = store;
@@ -24,6 +34,8 @@ export class StorageCollector {
   }
 
   async poll(): Promise<void> {
+    if (this.pollInFlight) return;
+    this.pollInFlight = true;
     const start = Date.now();
     try {
       const res = await fetch(`${this.getConfig().scrutiny.url}/api/summary`, {
@@ -41,9 +53,7 @@ export class StorageCollector {
           const dev = entry.device || {};
           const smart = entry.smart || {};
           const rawStatus = Number(dev.device_status ?? 0);
-          // Scrutiny bitmask: 0 = passed, 1 = failed SMART, 2 = failed Scrutiny, 3 = both
-          const status: ScrutinyDriveSummary["status"] =
-            rawStatus === 0 ? "passed" : rawStatus >= 2 ? "failed" : "warn";
+          const status = classifyScrutinyStatus(rawStatus);
           const updatedAt =
             smart.collector_date || dev.UpdatedAt || dev.updated_at || null;
           const archived = Boolean(dev.archived);
@@ -91,6 +101,8 @@ export class StorageCollector {
         Date.now() - start,
         err instanceof Error ? err.message : String(err)
       );
+    } finally {
+      this.pollInFlight = false;
     }
   }
 }

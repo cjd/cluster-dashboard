@@ -47,9 +47,22 @@ export async function longhornVolumeAction(
   const volRes = await fetch(volUrl, { signal: AbortSignal.timeout(4000) });
   if (!volRes.ok) throw new Error(`Longhorn GET volume HTTP ${volRes.status}`);
   const volJson = (await volRes.json()) as {
+    state?: string;
     replicas?: Array<{ name: string; failedAt?: string; running?: boolean }>;
   };
-  const failed = (volJson.replicas || []).filter((r) => Boolean(r.failedAt) || !r.running);
+  if (volJson.state !== "attached") {
+    throw new Error(
+      `Refusing to rebuild ${volumeName}: volume is ${volJson.state || "detached"}, not attached`
+    );
+  }
+  const replicas = volJson.replicas || [];
+  const healthy = replicas.filter((r) => Boolean(r.running) && !r.failedAt);
+  if (healthy.length === 0) {
+    throw new Error(
+      `Refusing to remove replicas on ${volumeName}: no healthy running replica exists (use salvage instead)`
+    );
+  }
+  const failed = replicas.filter((r) => Boolean(r.failedAt) || !r.running);
   if (failed.length === 0) {
     return `Volume ${volumeName} has no failed replicas requiring cleanup/rebuild`;
   }

@@ -1,3 +1,4 @@
+import { memo, useMemo } from "react";
 import {
   Box,
   Clock,
@@ -23,32 +24,41 @@ const NON_ERROR_REASONS = new Set([
   "PodInitializing",
 ]);
 
-export function K8sCard({
+export const K8sCard = memo(function K8sCard({
   snapshot,
   isAdmin,
   onSelectPod,
   onTriggerAction,
 }: Props) {
   const { pods, workloads, cronJobs, argoApps, certs } = snapshot.kubernetes;
-  const runningPods = pods.filter((p) => p.phase === "Running").length;
-  const pendingPods = pods.filter((p) => p.phase === "Pending").length;
-  const failingPods = pods.filter(
-    (p) =>
-      p.phase !== "Succeeded" &&
-      (p.phase === "Failed" ||
-        p.containers.some(
-          (c) => Boolean(c.reason) && !NON_ERROR_REASONS.has(c.reason!)
-        ))
-  ).length;
-  const unhealthyWorkloads = workloads.filter((w) => !w.healthy);
-
-  const topPods = [...pods]
-    .sort((a, b) => {
-      const pctDiff = (b.memLimitPct ?? 0) - (a.memLimitPct ?? 0);
-      if (Math.abs(pctDiff) > 5) return pctDiff;
-      return b.memMiB - a.memMiB;
-    })
-    .slice(0, 6);
+  const { runningPods, pendingPods, failingPods, unhealthyWorkloads, topPods } =
+    useMemo(() => {
+      const running = pods.filter((p) => p.phase === "Running").length;
+      const pending = pods.filter((p) => p.phase === "Pending").length;
+      const failing = pods.filter(
+        (p) =>
+          p.phase !== "Succeeded" &&
+          (p.phase === "Failed" ||
+            p.containers.some(
+              (c) => Boolean(c.reason) && !NON_ERROR_REASONS.has(c.reason!)
+            ))
+      ).length;
+      const unhealthy = workloads.filter((w) => !w.healthy);
+      const top = [...pods]
+        .sort((a, b) => {
+          const pctDiff = (b.memLimitPct ?? 0) - (a.memLimitPct ?? 0);
+          if (Math.abs(pctDiff) > 5) return pctDiff;
+          return b.memMiB - a.memMiB;
+        })
+        .slice(0, 6);
+      return {
+        runningPods: running,
+        pendingPods: pending,
+        failingPods: failing,
+        unhealthyWorkloads: unhealthy,
+        topPods: top,
+      };
+    }, [pods, workloads]);
 
   return (
     <div className="flex flex-col gap-3 rounded-xl border border-slate-800 bg-slate-900/75 p-4">
@@ -290,4 +300,4 @@ export function K8sCard({
       )}
     </div>
   );
-}
+});

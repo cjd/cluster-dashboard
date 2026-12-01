@@ -6,6 +6,7 @@ export class SecurityCollector {
   private readonly store: DashboardStore;
   private readonly getConfig: () => AppConfig;
   private timer: NodeJS.Timeout | null = null;
+  private pollInFlight = false;
   private initialized = false;
   private seenDecisionFirstSeen = new Map<number, number>();
 
@@ -26,6 +27,8 @@ export class SecurityCollector {
   }
 
   async poll(): Promise<void> {
+    if (this.pollInFlight) return;
+    this.pollInFlight = true;
     const start = Date.now();
     const { url, bouncerKey } = this.getConfig().crowdsec;
     if (!bouncerKey) {
@@ -36,6 +39,7 @@ export class SecurityCollector {
         0,
         "CROWDSEC_BOUNCER_KEY not configured"
       );
+      this.pollInFlight = false;
       return;
     }
 
@@ -99,6 +103,8 @@ export class SecurityCollector {
         Date.now() - start,
         err instanceof Error ? err.message : String(err)
       );
+    } finally {
+      this.pollInFlight = false;
     }
   }
 }

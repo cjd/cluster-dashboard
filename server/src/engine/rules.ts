@@ -138,6 +138,138 @@ export class HysteresisTracker {
 
 export type HaIgnoreMatcher = (id: string, integration?: string) => boolean;
 
+const INTEGRATION_TARGET_RE = /^[a-z0-9_.-]+$/i;
+const QUANTIFIER_BOUND_RE = /\{(\d+)(?:,(\d*))?\}/g;
+
+export function validateIgnorePattern(
+  pattern: string
+): { ok: true } | { ok: false; error: string } {
+  const trimmed = pattern.trim();
+  if (!trimmed) {
+    return { ok: false, error: "Ignore pattern cannot be empty" };
+  }
+  if (trimmed.length > 200) {
+    return { ok: false, error: "Ignore pattern exceeds maximum length (200)" };
+  }
+
+  if (trimmed.toLowerCase().startsWith("integration:")) {
+    const target = trimmed.slice("integration:".length).trim();
+    if (!target || !INTEGRATION_TARGET_RE.test(target)) {
+      return { ok: false, error: "Invalid integration ignore target" };
+    }
+    return { ok: true };
+  }
+
+  // Reject backreferences (\1..\9)
+  for (let i = 0; i < trimmed.length - 1; i++) {
+    if (trimmed[i] === "\\") {
+      if (trimmed[i + 1] >= "1" && trimmed[i + 1] <= "9") {
+        return { ok: false, error: "Backreferences are not allowed in ignore patterns" };
+      }
+      i++;
+    }
+  }
+
+  // Scan balanced groups outside [...] to catch nested quantifiers like (a+)+ and quantified lookarounds
+  let inCharClass = false;
+  const groupStack: Array<{ hasRepetition: boolean; isLookaround: boolean }> = [];
+
+  const isRepetitionAt = (idx: number): number => {
+    const ch = trimmed[idx];
+    if (ch === "+" || ch === "*") return 1;
+    if (ch === "{") {
+      const m = /^\{\s*(\d+)\s*(?:,\s*(\d*)\s*)?\}/.exec(trimmed.slice(idx));
+      if (m) return m[0].length;
+    }
+    return 0;
+  };
+
+  for (let i = 0; i < trimmed.length; i++) {
+    const ch = trimmed[i];
+    if (ch === "\\") {
+      i++;
+      continue;
+    }
+    if (inCharClass) {
+      if (ch === "]") inCharClass = false;
+      continue;
+    }
+    if (ch === "[") {
+      inCharClass = true;
+      continue;
+    }
+    if (ch === "(") {
+      let isLookaround = false;
+      if (trimmed[i + 1] === "?") {
+        const afterQ = trimmed.slice(i + 2, i + 4);
+        if (
+          afterQ.startsWith("=") ||
+          afterQ.startsWith("!") ||
+          afterQ.startsWith("<=") ||
+          afterQ.startsWith("<!")
+        ) {
+          isLookaround = true;
+        }
+      }
+      groupStack.push({ hasRepetition: false, isLookaround });
+      continue;
+    }
+    if (ch === ")") {
+      const grp = groupStack.pop();
+      if (!grp) {
+        return { ok: false, error: "Unbalanced parentheses in ignore pattern" };
+      }
+      const next = trimmed[i + 1];
+      const hasOuterQuantifier =
+        next === "+" ||
+        next === "*" ||
+        next === "?" ||
+        (next === "{" && isRepetitionAt(i + 1) > 0);
+      if (grp.isLookaround && hasOuterQuantifier) {
+        return { ok: false, error: "Quantified lookarounds are not allowed in ignore patterns" };
+      }
+      if (grp.hasRepetition && hasOuterQuantifier) {
+        return { ok: false, error: "Nested quantifiers are not allowed in ignore patterns" };
+      }
+      continue;
+    }
+
+    const repLen = isRepetitionAt(i);
+    if (repLen > 0) {
+      // Avoid confusing lazy/possessive '?' or '(?:...)'? - only mark repetition tokens
+      for (const grp of groupStack) {
+        grp.hasRepetition = true;
+      }
+      if (repLen > 1) {
+        QUANTIFIER_BOUND_RE.lastIndex = 0;
+        const m = QUANTIFIER_BOUND_RE.exec(trimmed.slice(i, i + repLen));
+        if (m) {
+          const low = Number(m[1]);
+          const high = m[2] ? Number(m[2]) : low;
+          if (low > 50 || (Number.isFinite(high) && high > 50)) {
+            return { ok: false, error: "Quantifier bound exceeds maximum (50)" };
+          }
+        }
+        i += repLen - 1;
+      }
+    }
+  }
+
+  if (inCharClass || groupStack.length > 0) {
+    return { ok: false, error: "Unbalanced regex syntax in ignore pattern" };
+  }
+
+  try {
+    new RegExp(trimmed, "i");
+    return { ok: true };
+  } catch (err) {
+    return {
+      ok: false,
+      error: `Invalid regex: ${err instanceof Error ? err.message : String(err)}`,
+    };
+  }
+}
+
 export function compileIgnoreMatchers(patterns: string[]): HaIgnoreMatcher[] {
   return patterns
     .map((p) => p.trim())
@@ -147,6 +279,10 @@ export function compileIgnoreMatchers(patterns: string[]): HaIgnoreMatcher[] {
         const target = pattern.slice("integration:".length).trim().toLowerCase();
         return (_id: string, integration?: string) =>
           Boolean(integration && integration.toLowerCase() === target);
+      }
+      if (!validateIgnorePattern(pattern).ok) {
+        const lower = pattern.toLowerCase();
+        return (id: string) => id.toLowerCase() === lower;
       }
       try {
         const re = new RegExp(pattern, "i");

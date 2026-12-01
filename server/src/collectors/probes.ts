@@ -78,6 +78,8 @@ export function parseNetAlertXMetrics(text: string): Partial<NetAlertXState> {
   };
 }
 
+const MAX_TCP_RESPONSE_BYTES = 256 * 1024;
+
 function sendTcpCommand(
   host: string,
   port: number,
@@ -87,6 +89,7 @@ function sendTcpCommand(
   return new Promise((resolve, reject) => {
     const socket = net.connect({ host, port });
     let buf = "";
+    let totalBytes = 0;
     let settled = false;
 
     const finish = (err?: Error) => {
@@ -107,6 +110,11 @@ function sendTcpCommand(
       socket.write(payload);
     });
     socket.on("data", (chunk) => {
+      totalBytes += chunk.length;
+      if (totalBytes > MAX_TCP_RESPONSE_BYTES) {
+        finish(new Error("TCP response exceeded 256 KiB limit"));
+        return;
+      }
       buf += chunk.toString("utf8");
     });
     socket.on("end", () => finish());
@@ -174,6 +182,7 @@ export class ProbesCollector {
   private readonly store: DashboardStore;
   private readonly getConfig: () => AppConfig;
   private timer: NodeJS.Timeout | null = null;
+  private pollInFlight = false;
   private readonly failureCounts = new Map<string, number>();
 
   constructor(store: DashboardStore, getConfig: () => AppConfig) {
@@ -206,6 +215,8 @@ export class ProbesCollector {
   }
 
   async poll(): Promise<void> {
+    if (this.pollInFlight) return;
+    this.pollInFlight = true;
     const start = Date.now();
     const cfg = this.getConfig();
     try {
@@ -242,6 +253,8 @@ export class ProbesCollector {
         Date.now() - start,
         err instanceof Error ? err.message : String(err)
       );
+    } finally {
+      this.pollInFlight = false;
     }
   }
 

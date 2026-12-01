@@ -50,6 +50,7 @@ export class HomeAssistantCollector {
   private reconnectDelayMs = 2000;
   private pollTimer: NodeJS.Timeout | null = null;
   private reconnectTimer: NodeJS.Timeout | null = null;
+  private emitTimer: NodeJS.Timeout | null = null;
 
   private statesMap = new Map<string, HaRawState>();
   private entityPlatformMap = new Map<string, string>();
@@ -79,8 +80,21 @@ export class HomeAssistantCollector {
     this.stopped = true;
     if (this.pollTimer) clearInterval(this.pollTimer);
     if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
+    if (this.emitTimer) {
+      clearTimeout(this.emitTimer);
+      this.emitTimer = null;
+    }
     this.ws?.close();
     this.ws = null;
+  }
+
+  private scheduleEmitState(delayMs = 1000): void {
+    if (this.emitTimer) return;
+    this.emitTimer = setTimeout(() => {
+      this.emitTimer = null;
+      this.emitState();
+    }, delayMs);
+    this.emitTimer.unref?.();
   }
 
   async refreshNow(): Promise<void> {
@@ -196,7 +210,7 @@ export class HomeAssistantCollector {
         } else {
           this.statesMap.delete(data.entity_id);
         }
-        this.emitState();
+        this.scheduleEmitState();
       } else if (evType === "system_log_event" && data) {
         const entry: HaSystemLogItem = {
           timestamp: new Date(
@@ -357,6 +371,10 @@ export class HomeAssistantCollector {
   }
 
   private emitState(): void {
+    if (this.emitTimer) {
+      clearTimeout(this.emitTimer);
+      this.emitTimer = null;
+    }
     const unavailableEntities: HaEntityItem[] = [];
     const lowBatteries: HaBatteryItem[] = [];
     let totalEntities = 0;

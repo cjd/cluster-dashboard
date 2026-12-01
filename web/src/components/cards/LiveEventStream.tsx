@@ -1,3 +1,4 @@
+import { memo } from "react";
 import { Terminal } from "lucide-react";
 import type { DashboardSnapshot, LiveEventItem } from "@cluster-dashboard/shared";
 import { formatRelativeTime, severityBadgeClass } from "../../utils/format";
@@ -7,7 +8,10 @@ interface Props {
   onInspectEvent: (event: LiveEventItem) => void;
 }
 
-export function LiveEventStream({ snapshot, onInspectEvent }: Props) {
+export const LiveEventStream = memo(function LiveEventStream({
+  snapshot,
+  onInspectEvent,
+}: Props) {
   const { liveEvents, loki } = snapshot;
 
   return (
@@ -70,4 +74,4 @@ export function LiveEventStream({ snapshot, onInspectEvent }: Props) {
       </div>
     </div>
   );
-}
+});

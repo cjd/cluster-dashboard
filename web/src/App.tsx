@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import type {
   ActionHint,
   HistorySeries,
@@ -134,13 +134,34 @@ export function App() {
     setDrawerTarget({ kind: "issue", issue });
   };
 
-  const handleInspectEvent = (event: LiveEventItem) => {
+  const handleSelectNode = useCallback(
+    (nodeName: string) => setDrawerTarget({ kind: "node", nodeName }),
+    [],
+  );
+
+  const handleSelectPod = useCallback(
+    (namespace: string, podName: string) =>
+      setDrawerTarget({ kind: "pod", namespace, podName }),
+    [],
+  );
+
+  const handleOpenHaDrawer = useCallback(
+    () => setDrawerTarget({ kind: "ha" }),
+    [],
+  );
+
+  const handleSelectVolume = useCallback(
+    (volumeName: string) => setDrawerTarget({ kind: "longhorn", volumeName }),
+    [],
+  );
+
+  const handleInspectEvent = useCallback((event: LiveEventItem) => {
     if (event.logQuery?.type === "ha") {
       setDrawerTarget({ kind: "ha" });
       return;
     }
     setDrawerTarget({ kind: "logs", event });
-  };
+  }, []);
 
   return (
     <div className="min-h-screen bg-slate-950 text-slate-100">
@@ -181,31 +202,27 @@ export function App() {
             nodes={snapshot.nodes}
             issues={snapshot.issues}
             historySeries={historySeries}
-            onSelectNode={(nodeName) => setDrawerTarget({ kind: "node", nodeName })}
+            onSelectNode={handleSelectNode}
           />
 
           <div className="grid grid-cols-1 gap-4 xl:grid-cols-2">
             <K8sCard
               snapshot={snapshot}
               isAdmin={isAdmin}
-              onSelectPod={(namespace, podName) =>
-                setDrawerTarget({ kind: "pod", namespace, podName })
-              }
+              onSelectPod={handleSelectPod}
               onTriggerAction={setPendingAction}
             />
 
             <HomeAssistantCard
               snapshot={snapshot}
               isAdmin={isAdmin}
-              onOpenHaDrawer={() => setDrawerTarget({ kind: "ha" })}
+              onOpenHaDrawer={handleOpenHaDrawer}
               onTriggerAction={setPendingAction}
             />
 
             <StorageCard
               snapshot={snapshot}
-              onSelectVolume={(volumeName) =>
-                setDrawerTarget({ kind: "longhorn", volumeName })
-              }
+              onSelectVolume={handleSelectVolume}
             />
 
             <div className="flex flex-col gap-4">

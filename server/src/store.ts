@@ -32,6 +32,7 @@ import {
   evaluateRules,
   HysteresisTracker,
   isEntityIgnored,
+  type HaIgnoreMatcher,
 } from "./engine/rules.js";
 
 const MAX_SPARK_POINTS = 120; // ~30 min at 15s cadence
@@ -85,7 +86,7 @@ function createEmptyEcosystemState(): HaEcosystemState {
       devicesOffline: [],
       updatesAvailable: 0,
       buildersReady: 0,
-      buildersTotal: 3,
+      buildersTotal: 0,
     },
     zigbee2mqtt: {
       online: false,
@@ -196,6 +197,8 @@ export class DashboardStore extends EventEmitter {
     ddnsErrors: [],
   };
 
+  private cachedIgnoreKey = "";
+  private cachedIgnoreMatchers: ReturnType<typeof compileIgnoreMatchers> = [];
   private cachedSnapshot: DashboardSnapshot;
   private emitTimer: NodeJS.Timeout | null = null;
 
@@ -256,6 +259,9 @@ export class DashboardStore extends EventEmitter {
     pvcMounts?: Map<string, string>;
     longhornVolumes: LonghornVolumeSummary[];
     longhornNodeDisks?: LonghornNodeDiskSummary[];
+    longhornCapacityPct?: number | null;
+    longhornUsedBytes?: number;
+    longhornTotalBytes?: number;
     volsyncBackups: BackupSummary[];
   }): void {
     // Merge existing influx host metrics & history onto nodes
@@ -300,12 +306,27 @@ export class DashboardStore extends EventEmitter {
     }
     if (data.pvcs) {
       this.pvcs = data.pvcs;
+      const livePvcKeys = new Set(data.pvcs.map((p) => `${p.namespace}/${p.name}`));
+      for (const key of this.pvcFsUsage.keys()) {
+        if (!livePvcKeys.has(key)) {
+          this.pvcFsUsage.delete(key);
+        }
+      }
     }
     if (data.longhornVolumes.length > 0) {
       this.longhornVolumes = data.longhornVolumes;
     }
     if (data.longhornNodeDisks) {
       this.longhornNodeDisks = data.longhornNodeDisks;
+    }
+    if (data.longhornCapacityPct !== undefined) {
+      this.longhornCapacityPct = data.longhornCapacityPct;
+    }
+    if (data.longhornUsedBytes !== undefined) {
+      this.longhornUsedBytes = data.longhornUsedBytes;
+    }
+    if (data.longhornTotalBytes !== undefined) {
+      this.longhornTotalBytes = data.longhornTotalBytes;
     }
     this.applyFsUsageToStorageAndPvcs();
 
@@ -584,10 +605,13 @@ export class DashboardStore extends EventEmitter {
   private buildSnapshot(): DashboardSnapshot {
     const config = this.getConfig();
     const dbIgnores = this.db.getHaIgnores().map((r) => r.pattern);
-    const matchers = compileIgnoreMatchers([
-      ...config.haIgnorePatterns,
-      ...dbIgnores,
-    ]);
+    const ignorePatterns = [...config.haIgnorePatterns, ...dbIgnores];
+    const ignoreKey = JSON.stringify(ignorePatterns);
+    if (ignoreKey !== this.cachedIgnoreKey) {
+      this.cachedIgnoreMatchers = compileIgnoreMatchers(ignorePatterns);
+      this.cachedIgnoreKey = ignoreKey;
+    }
+    const matchers = this.cachedIgnoreMatchers;
 
     const haWithIgnores: HomeAssistantState = {
       ...this.homeAssistant,

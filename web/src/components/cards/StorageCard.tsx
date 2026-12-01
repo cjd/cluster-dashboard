@@ -1,3 +1,4 @@
+import { memo, useMemo } from "react";
 import { Battery, ExternalLink, HardDrive, ShieldCheck } from "lucide-react";
 import type { DashboardSnapshot } from "@cluster-dashboard/shared";
 import { formatBytes, formatUptime, pctBarColor } from "../../utils/format";
@@ -7,7 +8,10 @@ interface Props {
   onSelectVolume: (volumeName: string) => void;
 }
 
-export function StorageCard({ snapshot, onSelectVolume }: Props) {
+export const StorageCard = memo(function StorageCard({
+  snapshot,
+  onSelectVolume,
+}: Props) {
   const {
     longhornVolumes,
     longhornNodeDisks = [],
@@ -19,20 +23,25 @@ export function StorageCard({ snapshot, onSelectVolume }: Props) {
     zfsPools = [],
   } = snapshot.storage;
   const upsList = snapshot.ups || [];
-  const lowHeadroomDisks = longhornNodeDisks.filter(
-    (d) => !d.ready || !d.schedulable || d.availablePct <= 15
-  );
-
-  const sortedVolumes = [...longhornVolumes].sort((a, b) => {
-    const score = (r: string) =>
-      r.toLowerCase() === "faulted" ? 0 : r.toLowerCase() === "degraded" ? 1 : 2;
-    return score(a.robustness) - score(b.robustness);
-  });
-
-  const healthyVols = longhornVolumes.filter(
-    (v) => v.robustness.toLowerCase() === "healthy"
-  ).length;
-  const degradedVols = longhornVolumes.length - healthyVols;
+  const { lowHeadroomDisks, sortedVolumes, healthyVols, degradedVols } = useMemo(() => {
+    const lowDisks = longhornNodeDisks.filter(
+      (d) => !d.ready || !d.schedulable || d.availablePct <= 15
+    );
+    const sorted = [...longhornVolumes].sort((a, b) => {
+      const score = (r: string) =>
+        r.toLowerCase() === "faulted" ? 0 : r.toLowerCase() === "degraded" ? 1 : 2;
+      return score(a.robustness) - score(b.robustness);
+    });
+    const healthy = longhornVolumes.filter(
+      (v) => v.robustness.toLowerCase() === "healthy"
+    ).length;
+    return {
+      lowHeadroomDisks: lowDisks,
+      sortedVolumes: sorted,
+      healthyVols: healthy,
+      degradedVols: longhornVolumes.length - healthy,
+    };
+  }, [longhornVolumes, longhornNodeDisks]);
 
   return (
     <div className="flex flex-col gap-3 rounded-xl border border-slate-800 bg-slate-900/75 p-4">
@@ -264,4 +273,4 @@ export function StorageCard({ snapshot, onSelectVolume }: Props) {
       ))}
     </div>
   );
-}
+});

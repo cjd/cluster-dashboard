@@ -8,7 +8,10 @@ export class HaEcosystemCollector {
   private readonly store: DashboardStore;
   private readonly getConfig: () => AppConfig;
   private timer: NodeJS.Timeout | null = null;
+  private pollInFlight = false;
   private mqttClient: mqtt.MqttClient | null = null;
+  private mariaPool: mysql.Pool | null = null;
+  private mariaPoolKey = "";
 
   private mqttState: HaEcosystemState["mqtt"] = {
     online: false,
@@ -24,6 +27,7 @@ export class HaEcosystemCollector {
   };
   private z2mAvailability = new Map<string, string>();
   private z2mLqi = new Map<string, number>();
+  private lastMqttPushKey = "";
 
   constructor(store: DashboardStore, getConfig: () => AppConfig) {
     this.store = store;
@@ -42,6 +46,11 @@ export class HaEcosystemCollector {
     if (this.timer) clearInterval(this.timer);
     this.mqttClient?.end(true);
     this.mqttClient = null;
+    if (this.mariaPool) {
+      void this.mariaPool.end().catch(() => null);
+      this.mariaPool = null;
+      this.mariaPoolKey = "";
+    }
   }
 
   private startMqtt(): void {
@@ -155,10 +164,17 @@ export class HaEcosystemCollector {
             }
           }
         }
-        this.store.setHaEcosystemState({
-          mqtt: { ...this.mqttState },
-          zigbee2mqtt: { ...this.z2mState },
+        const nextKey = JSON.stringify({
+          m: this.mqttState,
+          z: this.z2mState,
         });
+        if (nextKey !== this.lastMqttPushKey) {
+          this.lastMqttPushKey = nextKey;
+          this.store.setHaEcosystemState({
+            mqtt: { ...this.mqttState },
+            zigbee2mqtt: { ...this.z2mState },
+          });
+        }
       });
     } catch {
       this.mqttState.online = false;
@@ -186,41 +202,47 @@ export class HaEcosystemCollector {
   }
 
   async poll(): Promise<void> {
+    if (this.pollInFlight) return;
+    this.pollInFlight = true;
     const start = Date.now();
-    this.refreshZ2mDerivedFields();
-    const [frigate, esphome, mariadb] = await Promise.all([
-      this.pollFrigate(),
-      this.pollEsphome(),
-      this.pollMariaDb(),
-    ]);
+    try {
+      this.refreshZ2mDerivedFields();
+      const [frigate, esphome, mariadb] = await Promise.all([
+        this.pollFrigate(),
+        this.pollEsphome(),
+        this.pollMariaDb(),
+      ]);
 
-    // Check Z2M pod readiness as fallback if bridge/state hasn't published yet
-    const snap = this.store.getSnapshot();
-    const z2mPod = snap.kubernetes.pods.find((p) => p.name.startsWith("zigbee2mqtt"));
-    if (this.z2mState.bridgeState === "unknown" && z2mPod) {
-      this.z2mState = {
-        ...this.z2mState,
-        online: z2mPod.phase === "Running" && z2mPod.readyContainers > 0,
-        bridgeState: z2mPod.phase === "Running" ? "running" : z2mPod.phase,
-      };
+      // Check Z2M pod readiness as fallback if bridge/state hasn't published yet
+      const snap = this.store.getSnapshot();
+      const z2mPod = snap.kubernetes.pods.find((p) => p.name.startsWith("zigbee2mqtt"));
+      if (this.z2mState.bridgeState === "unknown" && z2mPod) {
+        this.z2mState = {
+          ...this.z2mState,
+          online: z2mPod.phase === "Running" && z2mPod.readyContainers > 0,
+          bridgeState: z2mPod.phase === "Running" ? "running" : z2mPod.phase,
+        };
+      }
+
+      this.store.setHaEcosystemState({
+        frigate,
+        esphome,
+        mariadb,
+        mqtt: { ...this.mqttState },
+        zigbee2mqtt: { ...this.z2mState },
+      });
+
+      const anyUp = frigate.online || esphome.online || mariadb.online || this.mqttState.online;
+      this.store.recordCollectorResult(
+        "ha-ecosystem",
+        "homeassistant",
+        anyUp,
+        Date.now() - start,
+        anyUp ? null : "All HA companion endpoints unreachable"
+      );
+    } finally {
+      this.pollInFlight = false;
     }
-
-    this.store.setHaEcosystemState({
-      frigate,
-      esphome,
-      mariadb,
-      mqtt: { ...this.mqttState },
-      zigbee2mqtt: { ...this.z2mState },
-    });
-
-    const anyUp = frigate.online || esphome.online || mariadb.online || this.mqttState.online;
-    this.store.recordCollectorResult(
-      "ha-ecosystem",
-      "homeassistant",
-      anyUp,
-      Date.now() - start,
-      anyUp ? null : "All HA companion endpoints unreachable"
-    );
   }
 
   private async pollFrigate(): Promise<HaEcosystemState["frigate"]> {
@@ -344,7 +366,7 @@ export class HaEcosystemCollector {
       w.name.startsWith("esphome-builder-")
     );
     const buildersReady = builders.filter((b) => b.healthy).length;
-    const buildersTotal = Math.max(builders.length, 3);
+    const buildersTotal = builders.length;
 
     try {
       const res = await fetch(`${this.getConfig().esphome.url}/devices`, {
@@ -415,9 +437,29 @@ export class HaEcosystemCollector {
     }
   }
 
+  private getMariaPool(dbCfg: AppConfig["mariadb"]): mysql.Pool {
+    const key = `${dbCfg.host}:${dbCfg.port}:${dbCfg.user}:${dbCfg.password}:${dbCfg.database}`;
+    if (!this.mariaPool || this.mariaPoolKey !== key) {
+      if (this.mariaPool) {
+        void this.mariaPool.end().catch(() => null);
+      }
+      this.mariaPoolKey = key;
+      this.mariaPool = mysql.createPool({
+        host: dbCfg.host,
+        port: dbCfg.port,
+        user: dbCfg.user,
+        password: dbCfg.password,
+        database: dbCfg.database,
+        connectionLimit: 1,
+        connectTimeout: 3000,
+      });
+    }
+    return this.mariaPool;
+  }
+
   private async pollMariaDb(): Promise<HaEcosystemState["mariadb"]> {
     const snap = this.store.getSnapshot();
-    const pod = snap.kubernetes.pods.find((p) => p.name.startsWith("ha-mariadb-12"));
+    const pod = snap.kubernetes.pods.find((p) => p.name.startsWith("ha-mariadb"));
     const mainC = pod?.containers.find((c) => c.name === "ha-mariadb");
     const backupC = pod?.containers.find((c) => c.name === "ha-mariadb-backup");
 
@@ -427,17 +469,9 @@ export class HaEcosystemCollector {
 
     const dbCfg = this.getConfig().mariadb;
     if (dbCfg.user && dbCfg.password) {
-      let conn: mysql.Connection | null = null;
       try {
-        conn = await mysql.createConnection({
-          host: dbCfg.host,
-          port: dbCfg.port,
-          user: dbCfg.user,
-          password: dbCfg.password,
-          database: dbCfg.database,
-          connectTimeout: 3000,
-        });
-        const [rows] = (await conn.query(
+        const pool = this.getMariaPool(dbCfg);
+        const [rows] = (await pool.query(
           "SHOW GLOBAL STATUS WHERE Variable_name IN ('Threads_connected', 'Threads_running')"
         )) as [Array<{ Variable_name: string; Value: string }>, any];
         online = true;
@@ -447,8 +481,6 @@ export class HaEcosystemCollector {
         }
       } catch {
         online = Boolean(mainC?.ready);
-      } finally {
-        await conn?.end().catch(() => null);
       }
     }
 

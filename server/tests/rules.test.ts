@@ -1,4 +1,5 @@
-import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
+import type { Issue } from "@cluster-dashboard/shared";
 import { loadConfig } from "../src/config.js";
 import { POD_ERROR_LOGQL } from "../src/collectors/loki.js";
 import { DashboardDatabase } from "../src/db/database.js";
@@ -14,10 +15,13 @@ import {
   parseNetAlertXMetrics,
   parseNutUpsVars,
 } from "../src/collectors/probes.js";
+import { classifyScrutinyStatus } from "../src/collectors/storage.js";
 import {
   classifyVolsyncSidecarStatus,
   computePodLimitUsage,
 } from "../src/collectors/k8s.js";
+import { longhornVolumeAction } from "../src/actions/longhorn.js";
+import { NtfyDispatcher } from "../src/engine/ntfy.js";
 import { isUnavailableHaState } from "../src/collectors/homeassistant.js";
 import {
   buildGrafanaExploreUrl,
@@ -25,6 +29,7 @@ import {
   evaluateRules,
   HysteresisTracker,
   isEntityIgnored,
+  validateIgnorePattern,
   type RulesInputState,
 } from "../src/engine/rules.js";
 
@@ -1515,5 +1520,171 @@ describe("evaluateRules", () => {
     expect(byId("net:traefik:5xx")?.deepLink).toBe(
       "https://grafana.example.com/d/custom-traefik/ingress"
     );
+  });
+
+  it("validates ignore patterns against ReDoS while permitting production pattern shapes", () => {
+    const validPatterns = [
+      "^sensor\\..*_last_boot$",
+      "^update\\..*$",
+      "^media_player\\..*$",
+      "integration:appliance_ws",
+      "integration:mobile_app",
+      "^switch\\.cloud_(alexa|google)",
+      "^select\\..*_playlist$",
+      "_segment_",
+      "^[^.]+\\.node_sensor_",
+      "^(light\\.pc_(fan_a|fan_b|case)|fan\\.pc_(rear|front)_fan)$",
+      "^[^.]+\\.ac_unit_",
+      "^([^.]+\\.(office_)?arm_|number\\.hand_servo_[1-6]_position$)",
+    ];
+    for (const p of validPatterns) {
+      expect(validateIgnorePattern(p), `expected valid: ${p}`).toEqual({ ok: true });
+    }
+
+    const invalidPatterns = [
+      "",
+      "a".repeat(201),
+      "integration:bad target!",
+      "(a+)+$",
+      "([a-z]+)*",
+      "(a{1,5}){3}",
+      "a{100}",
+      "(a)\\1",
+      "(?=a)+",
+      "[unclosed",
+    ];
+    for (const p of invalidPatterns) {
+      expect(validateIgnorePattern(p).ok, `expected invalid: ${p}`).toBe(false);
+    }
+  });
+
+  it("classifies Scrutiny bitmask status accurately", () => {
+    expect(classifyScrutinyStatus(0)).toBe("passed");
+    expect(classifyScrutinyStatus(1)).toBe("failed");
+    expect(classifyScrutinyStatus(2)).toBe("failed");
+    expect(classifyScrutinyStatus(3)).toBe("failed");
+    expect(classifyScrutinyStatus(4)).toBe("warn");
+  });
+
+  it("guards Longhorn replica rebuild unless attached with a healthy running replica", async () => {
+    const cfg = loadConfig({ LONGHORN_URL: "http://longhorn.example.test" });
+
+    // Detached volume rejected before any replicaRemove call
+    const detachedFetch = vi.fn(async () =>
+      new Response(
+        JSON.stringify({
+          state: "detached",
+          replicas: [{ name: "rep-1", running: false, failedAt: "2026-12-01T00:00:00Z" }],
+        }),
+        { status: 200 }
+      )
+    );
+    vi.stubGlobal("fetch", detachedFetch);
+    try {
+      await expect(
+        longhornVolumeAction(null, null, cfg, "pvc-1234", "rebuild")
+      ).rejects.toThrow("not attached");
+      expect(detachedFetch).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+
+    // Attached volume with 0 healthy replicas rejected before any replicaRemove call
+    const noHealthyFetch = vi.fn(async () =>
+      new Response(
+        JSON.stringify({
+          state: "attached",
+          replicas: [{ name: "rep-1", running: false, failedAt: "2026-12-01T00:00:00Z" }],
+        }),
+        { status: 200 }
+      )
+    );
+    vi.stubGlobal("fetch", noHealthyFetch);
+    try {
+      await expect(
+        longhornVolumeAction(null, null, cfg, "pvc-1234", "rebuild")
+      ).rejects.toThrow("no healthy running replica");
+      expect(noHealthyFetch).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+
+    // Attached volume with 1 healthy replica and 1 failed replica removes only the failed replica
+    const validFetch = vi.fn(async (input: string | URL) => {
+      const url = String(input);
+      if (url.includes("action=replicaRemove")) {
+        return new Response("{}", { status: 200 });
+      }
+      return new Response(
+        JSON.stringify({
+          state: "attached",
+          replicas: [
+            { name: "rep-good", running: true, failedAt: "" },
+            { name: "rep-bad", running: false, failedAt: "2026-12-01T00:00:00Z" },
+          ],
+        }),
+        { status: 200 }
+      );
+    });
+    vi.stubGlobal("fetch", validFetch);
+    try {
+      const msg = await longhornVolumeAction(null, null, cfg, "pvc-1234", "rebuild");
+      expect(msg).toContain("Removed 1 failed replica(s)");
+      expect(validFetch).toHaveBeenCalledTimes(2);
+      const [, removeInit] = validFetch.mock.calls[1] as [string, RequestInit];
+      expect(JSON.parse(String(removeInit.body))).toEqual({ name: "rep-bad" });
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("dispatches ntfy notifications via UTF-8 JSON body with Unicode punctuation", async () => {
+    const cfg = loadConfig({
+      NTFY_ENABLED: "true",
+      NTFY_URL: "https://ntfy.example.com/",
+      NTFY_TOPIC: "cluster-alerts",
+      NTFY_TOKEN: "test-token",
+      NTFY_MIN_SEVERITY: "warning",
+    });
+    const dispatcher = new NtfyDispatcher(db, () => cfg);
+    const nowMs = 1_700_000_000_000;
+    const unicodeIssue: Issue = {
+      id: "node:cpu:node1",
+      severity: "critical",
+      domain: "nodes",
+      source: "node1",
+      title: "High CPU — node1 • 96%",
+      detail: "Sustained CPU — ≥ 95% threshold",
+      metric: "96.2%",
+      deepLink: "https://grafana.example.com/d/system-stats",
+      firstSeen: new Date(nowMs).toISOString(),
+      lastSeen: new Date(nowMs).toISOString(),
+    };
+
+    const fetchMock = vi.fn(async () => new Response("{}", { status: 200 }));
+    vi.stubGlobal("fetch", fetchMock);
+    try {
+      const sent = await dispatcher.dispatch([unicodeIssue], nowMs);
+      expect(sent).toBe(1);
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit];
+      expect(url).toBe("https://ntfy.example.com");
+      expect(init.headers).toEqual({
+        "Content-Type": "application/json",
+        Authorization: "Bearer test-token",
+      });
+      const body = JSON.parse(String(init.body));
+      expect(body).toEqual({
+        topic: "cluster-alerts",
+        title: "[CRITICAL] High CPU — node1 • 96%",
+        message: "node1: Sustained CPU — ≥ 95% threshold (96.2%)",
+        priority: 5,
+        tags: ["rotating_light", "kubernetes"],
+        click: "https://grafana.example.com/d/system-stats",
+      });
+      expect(db.shouldSendNtfy("node:cpu:node1", "critical", 900, nowMs + 10_000)).toBe(false);
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });

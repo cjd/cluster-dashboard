@@ -37,5 +37,56 @@ export function createRequireAdmin(getConfig: () => AppConfig) {
       });
       return;
     }
+
+    const contentType = readHeaderValue(request.headers["content-type"]).toLowerCase();
+    if (contentType && !contentType.startsWith("application/json")) {
+      reply.code(415).send({ error: "Content-Type must be application/json" });
+      return;
+    }
+
+    const secFetchSite = readHeaderValue(request.headers["sec-fetch-site"]).toLowerCase();
+    if (secFetchSite && secFetchSite !== "same-origin" && secFetchSite !== "none") {
+      reply.code(403).send({ error: "Cross-site request blocked" });
+      return;
+    }
+
+    const secFetchMode = readHeaderValue(request.headers["sec-fetch-mode"]).toLowerCase();
+    if (secFetchMode === "no-cors") {
+      reply.code(403).send({ error: "Cross-site no-cors request blocked" });
+      return;
+    }
+
+    const origin = readHeaderValue(request.headers["origin"]);
+    if (origin) {
+      const expectedHost = (
+        readHeaderValue(request.headers["x-forwarded-host"]) ||
+        readHeaderValue(request.headers["host"])
+      )
+        .split(",")[0]
+        .trim()
+        .toLowerCase();
+      let originHost = "";
+      try {
+        originHost = new URL(origin).host.toLowerCase();
+      } catch {
+        originHost = "";
+      }
+      if (!originHost || !expectedHost || originHost !== expectedHost) {
+        reply.code(403).send({ error: "Request origin mismatch" });
+        return;
+      }
+    }
+
+    const cookie = readHeaderValue(request.headers["cookie"]);
+    if (
+      cookie &&
+      !contentType.startsWith("application/json") &&
+      readHeaderValue(request.headers["x-cluster-pulse-action"]) !== "1"
+    ) {
+      reply.code(403).send({
+        error: "Missing required JSON content-type or action header",
+      });
+      return;
+    }
   };
 }

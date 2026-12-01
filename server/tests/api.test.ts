@@ -124,4 +124,167 @@ describe("API integration, RBAC & audit log", () => {
     expect(r3.statusCode).toBe(400);
     expect(r3.json().message).toContain("last ready schedulable control-plane node");
   });
+
+  it("emits security headers on HTTP responses", async () => {
+    const res = await created.app.inject({ method: "GET", url: "/healthz" });
+    expect(res.statusCode).toBe(200);
+    expect(res.headers["x-content-type-options"]).toBe("nosniff");
+    expect(res.headers["x-frame-options"]).toBe("SAMEORIGIN");
+    expect(res.headers["referrer-policy"]).toBe("same-origin");
+    expect(res.headers["permissions-policy"]).toBe(
+      "camera=(), microphone=(), geolocation=()"
+    );
+    expect(res.headers["content-security-policy"]).toContain("default-src 'self'");
+  });
+
+  it("enforces CSRF and Content-Type protections on mutating actions", async () => {
+    const crossSite = await created.app.inject({
+      method: "POST",
+      url: "/api/actions/refresh",
+      headers: {
+        "x-forwarded-user": "admin@example.com",
+        "sec-fetch-site": "cross-site",
+      },
+    });
+    expect(crossSite.statusCode).toBe(403);
+
+    const noCors = await created.app.inject({
+      method: "POST",
+      url: "/api/actions/refresh",
+      headers: {
+        "x-forwarded-user": "admin@example.com",
+        "sec-fetch-mode": "no-cors",
+      },
+    });
+    expect(noCors.statusCode).toBe(403);
+
+    const evilOrigin = await created.app.inject({
+      method: "POST",
+      url: "/api/actions/refresh",
+      headers: {
+        "x-forwarded-user": "admin@example.com",
+        origin: "https://evil.example",
+        host: "dash.example.com",
+      },
+    });
+    expect(evilOrigin.statusCode).toBe(403);
+
+    const wrongType = await created.app.inject({
+      method: "POST",
+      url: "/api/actions/refresh",
+      headers: {
+        "x-forwarded-user": "admin@example.com",
+        "content-type": "text/plain",
+      },
+      payload: "plain-text",
+    });
+    expect(wrongType.statusCode).toBe(415);
+
+    const cookieWithoutActionHeader = await created.app.inject({
+      method: "POST",
+      url: "/api/actions/refresh",
+      headers: {
+        "x-forwarded-user": "admin@example.com",
+        cookie: "session=abc",
+      },
+    });
+    expect(cookieWithoutActionHeader.statusCode).toBe(403);
+
+    const validSameOrigin = await created.app.inject({
+      method: "POST",
+      url: "/api/actions/refresh",
+      headers: {
+        "x-forwarded-user": "admin@example.com",
+        cookie: "session=abc",
+        "x-cluster-pulse-action": "1",
+        origin: "https://dash.example.com",
+        host: "dash.example.com",
+        "sec-fetch-site": "same-origin",
+      },
+    });
+    expect(validSameOrigin.statusCode).toBe(200);
+    expect(validSameOrigin.json().ok).toBe(true);
+  });
+
+  it("requires valid target selectors on /api/logs and safe numeric limits", async () => {
+    expect(
+      (await created.app.inject({ method: "GET", url: "/api/logs?type=pod" })).statusCode
+    ).toBe(400);
+    expect(
+      (
+        await created.app.inject({
+          method: "GET",
+          url: "/api/logs?type=pod&pod=bad%22quote",
+        })
+      ).statusCode
+    ).toBe(400);
+    expect(
+      (await created.app.inject({ method: "GET", url: "/api/logs?type=systemd" }))
+        .statusCode
+    ).toBe(400);
+
+    const scopedPod = await created.app.inject({
+      method: "GET",
+      url: "/api/logs?type=pod&namespace=default&pod=nginx-0",
+    });
+    expect(scopedPod.statusCode).toBe(200);
+
+    const haLogs = await created.app.inject({
+      method: "GET",
+      url: "/api/logs?type=ha",
+    });
+    expect(haLogs.statusCode).toBe(200);
+
+    const auditNan = await created.app.inject({
+      method: "GET",
+      url: "/api/audit?limit=abc",
+    });
+    expect(auditNan.statusCode).toBe(200);
+    expect(Array.isArray(auditNan.json().entries)).toBe(true);
+
+    const historyNan = await created.app.inject({
+      method: "GET",
+      url: "/api/history?limit=NaN",
+    });
+    expect(historyNan.statusCode).toBe(200);
+    expect(Array.isArray(historyNan.json().issues)).toBe(true);
+  });
+
+  it("validates HA YAML reload domains and rejects unsafe ignore regexes", async () => {
+    const protoDomain = await created.app.inject({
+      method: "POST",
+      url: "/api/actions/ha/yaml/reload",
+      headers: { "x-forwarded-user": "admin@example.com" },
+      payload: { domain: "toString" },
+    });
+    expect(protoDomain.statusCode).toBe(400);
+
+    const invalidDomain = await created.app.inject({
+      method: "POST",
+      url: "/api/actions/ha/yaml/reload",
+      headers: { "x-forwarded-user": "admin@example.com" },
+      payload: { domain: "invalid" },
+    });
+    expect(invalidDomain.statusCode).toBe(400);
+
+    for (const badPattern of ["(a+)+$", "(?=a)+foo", "(a)\\1"]) {
+      const badIgnore = await created.app.inject({
+        method: "POST",
+        url: "/api/actions/ha/ignore",
+        headers: { "x-forwarded-user": "admin@example.com" },
+        payload: { pattern: badPattern },
+      });
+      expect(badIgnore.statusCode).toBe(400);
+    }
+
+    const goodIgnore = await created.app.inject({
+      method: "POST",
+      url: "/api/actions/ha/ignore",
+      headers: { "x-forwarded-user": "admin@example.com" },
+      payload: {
+        pattern: "^([^.]+\\.(office_)?device_|number\\.servo_[1-6]_position$)",
+      },
+    });
+    expect(goodIgnore.statusCode).toBe(200);
+  });
 });

@@ -1,3 +1,4 @@
+import { memo, useMemo } from "react";
 import {
   BatteryCharging,
   Camera,
@@ -22,7 +23,7 @@ interface Props {
   onTriggerAction: (action: PendingAction) => void;
 }
 
-export function HomeAssistantCard({
+export const HomeAssistantCard = memo(function HomeAssistantCard({
   snapshot,
   isAdmin,
   onOpenHaDrawer,
@@ -30,7 +31,10 @@ export function HomeAssistantCard({
 }: Props) {
   const ha = snapshot.homeAssistant;
   const eco = snapshot.haEcosystem;
-  const unavailActive = ha.unavailableEntities.filter((e) => !e.ignored);
+  const unavailActive = useMemo(
+    () => ha.unavailableEntities.filter((e) => !e.ignored),
+    [ha.unavailableEntities]
+  );
 
   return (
     <div className="flex flex-col gap-3 rounded-xl border border-slate-800 bg-slate-900/75 p-4">
@@ -338,7 +342,7 @@ export function HomeAssistantCard({
       <div className="flex items-center justify-between rounded-lg bg-slate-950/70 px-3 py-1.5 font-mono text-[11px] text-slate-400">
         <span className="flex items-center gap-1.5">
           <Database className="h-3.5 w-3.5 text-cyan-400" />
-          ha-mariadb-12:{" "}
+          MariaDB:{" "}
           <span
             className={
               eco.mariadb.online ? "text-emerald-400" : "text-rose-400"
@@ -362,4 +366,4 @@ export function HomeAssistantCard({
       </div>
     </div>
   );
-}
+});

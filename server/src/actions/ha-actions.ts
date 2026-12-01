@@ -48,19 +48,22 @@ export async function haReloadYamlAction(
   haCollector: HomeAssistantCollector | null,
   mockSim: MockClusterSimulator | null,
   config: AppConfig,
-  domain: "all" | "automation" | "script" | "scene" | "core"
+  domain: string
 ): Promise<string> {
-  if (mockSim) {
-    return `Reloaded mock Home Assistant ${domain} configuration`;
-  }
-  const serviceMap: Record<typeof domain, string> = {
+  const serviceMap = {
     all: "/api/services/homeassistant/reload_all",
     core: "/api/services/homeassistant/reload_core_config",
     automation: "/api/services/automation/reload",
     script: "/api/services/script/reload",
     scene: "/api/services/scene/reload",
-  };
-  await callHaRest(config, serviceMap[domain]);
+  } as const;
+  if (!Object.hasOwn(serviceMap, domain)) {
+    throw new Error(`Invalid Home Assistant reload domain: "${String(domain)}"`);
+  }
+  if (mockSim) {
+    return `Reloaded mock Home Assistant ${domain} configuration`;
+  }
+  await callHaRest(config, serviceMap[domain as keyof typeof serviceMap]);
   void haCollector?.refreshNow();
   return `Reloaded Home Assistant ${domain} configuration`;
 }
