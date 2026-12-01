@@ -1,11 +1,21 @@
-import type { LogLine, LokiErrorBucket, LokiErrorSummary } from "@cluster-dashboard/shared";
+import type {
+  IssueLogFilter,
+  LogLine,
+  LokiErrorBucket,
+  LokiErrorSummary,
+} from "@cluster-dashboard/shared";
 import type { AppConfig } from "../config.js";
 import type { DashboardStore } from "../store.js";
 
 const SAFE_LABEL_RE = /^[a-zA-Z0-9._-]+$/;
 
-export const POD_ERROR_LOGQL =
-  '{job="podlogs"} != "caller=metrics.go" != "caller=engine.go" != "caller=roundtrip.go" |~ "(?i)\\\\b(error|fatal|panic|critical)\\\\b"';
+export const POD_ERROR_FILTER =
+  '!= "caller=metrics.go" != "caller=engine.go" != "caller=roundtrip.go" |~ "(?i)\\\\b(error|fatal|panic|critical)\\\\b"';
+export const BACKUP_ERROR_FILTER =
+  '|~ "(?i)(error|fail|denied|refused|broken pipe|timed out)"';
+export const MARIADB_BACKUP_ERROR_FILTER = '|~ "(?i)(error|fail|denied|cannot)"';
+export const DDNS_ERROR_FILTER = '|~ "(?i)(error|fail|unauthorized|timeout)"';
+export const POD_ERROR_LOGQL = `{job="podlogs"} ${POD_ERROR_FILTER}`;
 
 function sanitizeLabel(val: string | undefined): string {
   if (!val || !SAFE_LABEL_RE.test(val)) return "";
@@ -17,17 +27,22 @@ function aggregatePodStreams(res: LokiQueryResult): LokiErrorBucket[] {
   for (const stream of res.data?.result || []) {
     const ns = stream.stream?.namespace || "default";
     const pod = stream.stream?.pod || "unknown";
+    const container = stream.stream?.container || undefined;
     const values = stream.values || [];
     const key = `${ns}/${pod}`;
     const existing = podMap.get(key);
     const sample = values[0]?.[1];
     if (existing) {
       existing.count15m += values.length;
+      if (existing.container !== container) {
+        existing.container = undefined;
+      }
     } else {
       podMap.set(key, {
         kind: "pod",
         namespace: ns,
         source: pod,
+        container,
         count15m: values.length,
         sampleLine: sample,
       });
@@ -111,17 +126,17 @@ export class LokiCollector {
           1000
         ),
         this.queryRange(
-          '{job="podlogs", container="backupvolumes"} |~ "(?i)(error|fail|denied|refused|broken pipe|timed out)"',
+          `{job="podlogs", container="backupvolumes"} ${BACKUP_ERROR_FILTER}`,
           60,
           100
         ).catch(() => emptyRes),
         this.queryRange(
-          '{job="podlogs", container="ha-mariadb-backup"} |~ "(?i)(error|fail|denied|cannot)"',
+          `{job="podlogs", container="ha-mariadb-backup"} ${MARIADB_BACKUP_ERROR_FILTER}`,
           60,
           100
         ).catch(() => emptyRes),
         this.queryRange(
-          '{job="podlogs", namespace="website"} |~ "(?i)(error|fail|unauthorized|timeout)"',
+          `{job="podlogs", namespace="website"} ${DDNS_ERROR_FILTER}`,
           60,
           100
         ).catch(() => emptyRes),
@@ -199,6 +214,8 @@ export class LokiCollector {
     container?: string;
     host?: string;
     unit?: string;
+    filter?: IssueLogFilter;
+    minutes?: number;
     limit?: number;
   }): Promise<LogLine[]> {
     const selectors: string[] = [];
@@ -216,11 +233,27 @@ export class LokiCollector {
       const unit = sanitizeLabel(opts.unit);
       if (host) selectors.push(`host="${host}"`);
       if (unit) selectors.push(`unit="${unit}"`);
+      if (opts.filter === "errors") {
+        selectors.push('level=~"emerg|alert|critical|error"');
+      }
     }
 
-    const logql = `{${selectors.join(", ")}}`;
+    let logql = `{${selectors.join(", ")}}`;
+    if (opts.type === "pod" && opts.filter) {
+      const filterSuffix =
+        opts.filter === "backup"
+          ? BACKUP_ERROR_FILTER
+          : opts.filter === "mariadb-backup"
+            ? MARIADB_BACKUP_ERROR_FILTER
+            : opts.filter === "ddns"
+              ? DDNS_ERROR_FILTER
+              : POD_ERROR_FILTER;
+      logql = `${logql} ${filterSuffix}`;
+    }
+
+    const minutesBack = Math.max(15, Math.min(180, opts.minutes || 60));
     const limit = Math.max(10, Math.min(300, opts.limit || 100));
-    const res = await this.queryRange(logql, 60, limit);
+    const res = await this.queryRange(logql, minutesBack, limit);
     const lines: LogLine[] = [];
     for (const stream of res.data?.result || []) {
       const level = stream.stream?.level;

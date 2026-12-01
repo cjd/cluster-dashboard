@@ -3,7 +3,12 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import Fastify, { type FastifyInstance } from "fastify";
 import fastifyStatic from "@fastify/static";
-import type { DashboardSnapshot, HistoryResponse, LogsResponse } from "@cluster-dashboard/shared";
+import type {
+  DashboardSnapshot,
+  HistoryResponse,
+  IssueLogFilter,
+  LogsResponse,
+} from "@cluster-dashboard/shared";
 import { loadConfig, watchConfigFile, type AppConfig } from "./config.js";
 import { DashboardDatabase } from "./db/database.js";
 import { resolveUserContext } from "./auth.js";
@@ -192,8 +197,26 @@ export async function createApp(opts?: {
       container?: string;
       host?: string;
       unit?: string;
+      filter?: string;
+      minutes?: string;
       limit?: string;
     };
+
+    const validFilters = new Set<IssueLogFilter>([
+      "errors",
+      "backup",
+      "mariadb-backup",
+      "ddns",
+    ]);
+    const filter =
+      q.filter && validFilters.has(q.filter as IssueLogFilter)
+        ? (q.filter as IssueLogFilter)
+        : undefined;
+    const parsedMinutes = q.minutes ? Number(q.minutes) : undefined;
+    const minutes =
+      parsedMinutes !== undefined && Number.isFinite(parsedMinutes)
+        ? parsedMinutes
+        : undefined;
 
     const type: LogsResponse["type"] =
       q.type === "systemd" || q.type === "ha" ? q.type : "pod";
@@ -238,6 +261,8 @@ export async function createApp(opts?: {
         container: q.container,
         host: q.host,
         unit: q.unit,
+        filter,
+        minutes,
         limit: q.limit ? Number(q.limit) : 100,
       });
       return { type, target, lines } satisfies LogsResponse;

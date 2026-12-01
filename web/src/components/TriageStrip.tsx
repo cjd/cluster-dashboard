@@ -271,6 +271,11 @@ export function TriageStrip({
                       href={issue.deepLink}
                       target="_blank"
                       rel="noreferrer"
+                      title={
+                        issue.deepLink.includes("/explore")
+                          ? "Open matching logs in Grafana Explore"
+                          : "Open source"
+                      }
                       className="flex items-center gap-1 rounded bg-slate-900 px-2 py-0.5 text-slate-300 hover:bg-slate-800 hover:text-white"
                     >
                       <ExternalLink className="h-3 w-3" />

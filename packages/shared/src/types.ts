@@ -56,6 +56,19 @@ export interface GroupedIssueChild {
   detail?: string;
 }
 
+export type IssueLogFilter = "errors" | "backup" | "mariadb-backup" | "ddns";
+
+export interface IssueLogQuery {
+  type: "pod" | "systemd" | "ha";
+  namespace?: string;
+  pod?: string;
+  container?: string;
+  host?: string;
+  unit?: string;
+  filter?: IssueLogFilter;
+  minutes?: number;
+}
+
 export interface Issue {
   id: string;
   severity: Severity;
@@ -67,6 +80,7 @@ export interface Issue {
   firstSeen: string;
   lastSeen: string;
   deepLink?: string;
+  logQuery?: IssueLogQuery;
   snoozedUntil?: string;
   acknowledged?: boolean;
   actionHint?: ActionHint;
@@ -537,6 +551,7 @@ export interface NetworkState {
 export interface LokiErrorBucket {
   source: string;
   namespace?: string;
+  container?: string;
   kind: "pod" | "systemd";
   host?: string;
   count15m: number;
@@ -572,6 +587,7 @@ export interface LiveEventItem {
 export interface DeepLinks {
   headlamp: string;
   grafana: string;
+  grafanaLokiUid?: string;
   argocd: string;
   longhorn: string;
   scrutiny: string;

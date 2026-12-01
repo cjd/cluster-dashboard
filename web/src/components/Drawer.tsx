@@ -120,6 +120,7 @@ export function Drawer({
   }>({ issues: [], ignores: [] });
   const [expandedHaGroups, setExpandedHaGroups] = useState<Set<string>>(new Set());
   const [showIgnoredHa, setShowIgnoredHa] = useState(false);
+  const [issueLogErrorsOnly, setIssueLogErrorsOnly] = useState(true);
 
   const toggleHaGroup = (groupKey: string) => {
     setExpandedHaGroups((prev) => {
@@ -130,7 +131,10 @@ export function Drawer({
     });
   };
 
-  const loadTargetData = async (current: DrawerTarget) => {
+  const loadTargetData = async (
+    current: DrawerTarget,
+    errorsOnly = issueLogErrorsOnly
+  ) => {
     setLogs([]);
     setLogsError(null);
     if (current.kind === "node") {
@@ -168,6 +172,21 @@ export function Drawer({
       } finally {
         setLogsLoading(false);
       }
+    } else if (current.kind === "issue" && current.issue.logQuery) {
+      const lq = current.issue.logQuery;
+      setLogsLoading(true);
+      try {
+        const res = await fetchLogsApi({
+          ...lq,
+          filter: errorsOnly ? lq.filter : undefined,
+          limit: 100,
+        });
+        setLogs(res.lines);
+      } catch (err) {
+        setLogsError(err instanceof Error ? err.message : String(err));
+      } finally {
+        setLogsLoading(false);
+      }
     } else if (current.kind === "ha") {
       try {
         const hist = await fetchIssueHistoryApi();
@@ -192,7 +211,8 @@ export function Drawer({
 
   useEffect(() => {
     if (!target) return;
-    void loadTargetData(target);
+    setIssueLogErrorsOnly(true);
+    void loadTargetData(target, true);
   }, [target]);
 
   if (!target) return null;
@@ -972,10 +992,43 @@ export function Drawer({
                     rel="noreferrer"
                     className="flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-800 px-3 py-1.5 text-xs text-slate-200 hover:bg-slate-700"
                   >
-                    Open Tool <ExternalLink className="h-3.5 w-3.5" />
+                    {target.issue.deepLink.includes("/explore")
+                      ? "Open in Grafana Explore"
+                      : target.issue.deepLink.startsWith(snapshot.deepLinks.grafana)
+                        ? "Open in Grafana"
+                        : "Open Source"}{" "}
+                    <ExternalLink className="h-3.5 w-3.5" />
                   </a>
                 )}
               </div>
+
+              {target.issue.logQuery && (
+                <div className="space-y-2">
+                  {target.issue.logQuery.filter && (
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-xs text-slate-400">
+                        Source logs ({issueLogErrorsOnly ? "matching errors" : "all lines"})
+                      </span>
+                      <button
+                        onClick={() => {
+                          const next = !issueLogErrorsOnly;
+                          setIssueLogErrorsOnly(next);
+                          void loadTargetData(target, next);
+                        }}
+                        className="rounded bg-slate-800 px-2 py-0.5 text-[11px] text-slate-300 hover:bg-slate-700"
+                      >
+                        {issueLogErrorsOnly ? "Show all logs" : "Show matching error lines"}
+                      </button>
+                    </div>
+                  )}
+                  <LogViewer
+                    lines={logs}
+                    loading={logsLoading}
+                    error={logsError}
+                    onReload={() => void loadTargetData(target, issueLogErrorsOnly)}
+                  />
+                </div>
+              )}
             </>
           )}
 

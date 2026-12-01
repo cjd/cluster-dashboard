@@ -8,6 +8,7 @@ import type {
   HaEcosystemState,
   HomeAssistantState,
   Issue,
+  IssueLogQuery,
   K8sEventItem,
   LokiErrorSummary,
   LonghornNodeDiskSummary,
@@ -23,7 +24,52 @@ import type {
   ZfsPoolSummary,
 } from "@cluster-dashboard/shared";
 import type { AppConfig } from "../config.js";
+import {
+  BACKUP_ERROR_FILTER,
+  DDNS_ERROR_FILTER,
+  MARIADB_BACKUP_ERROR_FILTER,
+  POD_ERROR_FILTER,
+} from "../collectors/loki.js";
 import type { DashboardDatabase } from "../db/database.js";
+
+function escapeLogql(val: string): string {
+  return val.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+}
+
+function normalizeLokiPodLabel(podName: string): string {
+  return podName
+    .replace(/-[a-z0-9]{8,10}-[a-z0-9]{5}$/, "")
+    .replace(/-\d+$/, "");
+}
+
+function buildSystemStatsUrl(grafanaBaseUrl: string, host: string): string {
+  const base = grafanaBaseUrl.replace(/\/+$/, "");
+  return `${base}/d/system-stats/system-stats?var-server=${encodeURIComponent(host)}`;
+}
+
+export function buildGrafanaExploreUrl(
+  grafanaBaseUrl: string,
+  lokiUid: string,
+  expr: string,
+  from = "now-1h"
+): string {
+  const base = grafanaBaseUrl.replace(/\/+$/, "");
+  const panes = {
+    a: {
+      datasource: lokiUid,
+      queries: [
+        {
+          refId: "A",
+          expr,
+          queryType: "range",
+          datasource: { type: "loki", uid: lokiUid },
+        },
+      ],
+      range: { from, to: "now" },
+    },
+  };
+  return `${base}/explore?schemaVersion=1&panes=${encodeURIComponent(JSON.stringify(panes))}`;
+}
 
 export interface RulesInputState {
   collectors: CollectorHealth[];
@@ -154,6 +200,7 @@ export function evaluateRules(
   const nowIso = new Date(nowMs).toISOString();
   const t = config.thresholds;
   const links = config.deepLinks;
+  const lokiUid = links.grafanaLokiUid || "loki";
   const sustain = t.hysteresisSec;
   const seenHysteresisKeys = new Set<string>();
   const rawIssues: Issue[] = [];
@@ -170,7 +217,9 @@ export function evaluateRules(
     source: string,
     title: string,
     detail: string,
-    opts?: Partial<Pick<Issue, "metric" | "deepLink" | "actionHint" | "firstSeen">>
+    opts?: Partial<
+      Pick<Issue, "metric" | "deepLink" | "logQuery" | "actionHint" | "firstSeen">
+    >
   ) => {
     rawIssues.push({
       id,
@@ -181,6 +230,7 @@ export function evaluateRules(
       detail,
       metric: opts?.metric,
       deepLink: opts?.deepLink,
+      logQuery: opts?.logQuery,
       actionHint: opts?.actionHint,
       firstSeen: opts?.firstSeen || hysteresis.getFirstSeenIso(id, nowIso),
       lastSeen: nowIso,
@@ -311,6 +361,8 @@ export function evaluateRules(
       );
     }
 
+    const nodeStatsUrl = buildSystemStatsUrl(links.grafana, node.name);
+
     if (checkSustained(`node:cpu:${node.name}`, node.cpuPct >= nt.nodeCpuWarnPct)) {
       const crit = node.cpuPct >= nt.nodeCpuCritPct;
       addIssue(
@@ -320,7 +372,7 @@ export function evaluateRules(
         `node/${node.name}`,
         `High CPU on ${node.name}`,
         `Sustained CPU utilization at ${node.cpuPct.toFixed(1)}%`,
-        { metric: `${node.cpuPct.toFixed(1)}%`, deepLink: links.grafana }
+        { metric: `${node.cpuPct.toFixed(1)}%`, deepLink: nodeStatsUrl }
       );
     }
 
@@ -336,7 +388,7 @@ export function evaluateRules(
         `node/${node.name}`,
         `High disk I/O wait on ${node.name}`,
         `Sustained CPU iowait at ${node.iowaitPct.toFixed(1)}%`,
-        { metric: `${node.iowaitPct.toFixed(1)}% iowait`, deepLink: links.grafana }
+        { metric: `${node.iowaitPct.toFixed(1)}% iowait`, deepLink: nodeStatsUrl }
       );
     }
 
@@ -349,7 +401,7 @@ export function evaluateRules(
         `node/${node.name}`,
         `High memory on ${node.name}`,
         `Memory usage ${node.memPct.toFixed(1)}% (${node.memUsedGiB.toFixed(1)} / ${node.memTotalGiB.toFixed(1)} GiB)`,
-        { metric: `${node.memPct.toFixed(1)}%`, deepLink: links.grafana }
+        { metric: `${node.memPct.toFixed(1)}%`, deepLink: nodeStatsUrl }
       );
     }
 
@@ -364,7 +416,7 @@ export function evaluateRules(
         `node/${node.name}`,
         `Swap pressure on ${node.name}`,
         `Swap at ${node.swapPct.toFixed(0)}% while RAM is at ${node.memPct.toFixed(1)}%`,
-        { metric: `${node.swapPct.toFixed(0)}% swap`, deepLink: links.grafana }
+        { metric: `${node.swapPct.toFixed(0)}% swap`, deepLink: nodeStatsUrl }
       );
     }
 
@@ -384,7 +436,7 @@ export function evaluateRules(
         `node/${node.name}`,
         `High load average on ${node.name}`,
         `5m load ${node.load5.toFixed(2)} across ${cores} cores (${loadPerCore.toFixed(2)}/core)`,
-        { metric: `load ${node.load5.toFixed(1)}`, deepLink: links.grafana }
+        { metric: `load ${node.load5.toFixed(1)}`, deepLink: nodeStatsUrl }
       );
     }
 
@@ -397,7 +449,7 @@ export function evaluateRules(
         `node/${node.name}`,
         `Disk space low on ${node.name}`,
         `Root/data filesystem at ${node.diskPct.toFixed(1)}%`,
-        { metric: `${node.diskPct.toFixed(1)}%`, deepLink: links.grafana }
+        { metric: `${node.diskPct.toFixed(1)}%`, deepLink: nodeStatsUrl }
       );
     }
 
@@ -413,7 +465,7 @@ export function evaluateRules(
         `node/${node.name}`,
         `High temperature on ${node.name}`,
         `System temperature at ${node.tempC.toFixed(1)}°C`,
-        { metric: `${node.tempC.toFixed(1)}°C`, deepLink: links.grafana }
+        { metric: `${node.tempC.toFixed(1)}°C`, deepLink: nodeStatsUrl }
       );
     }
 
@@ -434,7 +486,7 @@ export function evaluateRules(
         `${netErrs.toFixed(0)} errors/min, ${netDrops.toFixed(0)} drops/min across host NICs`,
         {
           metric: `${Math.round(netErrs + netDrops)}/min`,
-          deepLink: links.grafana,
+          deepLink: nodeStatsUrl,
         }
       );
     }
@@ -451,7 +503,7 @@ export function evaluateRules(
         `node/${node.name}`,
         `Recent reboot on ${node.name}`,
         `Node booted ${Math.max(1, Math.round(node.uptimeSec / 60))}m ago`,
-        { metric: `${Math.max(1, Math.round(node.uptimeSec / 60))}m up`, deepLink: links.grafana }
+        { metric: `${Math.max(1, Math.round(node.uptimeSec / 60))}m up`, deepLink: nodeStatsUrl }
       );
     }
 
@@ -470,7 +522,7 @@ export function evaluateRules(
         `Last router wg0 handshake ${Math.round(node.wgLastHandshakeAgeSec / 60)}m ago (${node.ip})`,
         {
           metric: `${Math.round(node.wgLastHandshakeAgeSec / 60)}m stale`,
-          deepLink: links.grafana,
+          deepLink: nodeStatsUrl,
         }
       );
     }
@@ -501,6 +553,8 @@ export function evaluateRules(
       failingContainer?.lastTerminationReason ||
       "";
 
+    const lokiPodName = normalizeLokiPodLabel(pod.name);
+
     if (CRITICAL_POD_REASONS.has(reason) || pod.phase === "Failed") {
       addIssue(
         `pod:fail:${ref}`,
@@ -512,6 +566,12 @@ export function evaluateRules(
         {
           metric: reason || pod.phase,
           deepLink: `${links.headlamp}/c/main/pods/${pod.namespace}/${pod.name}`,
+          logQuery: {
+            type: "pod",
+            namespace: pod.namespace,
+            pod: lokiPodName,
+            minutes: 30,
+          },
           actionHint: {
             type: "k8s.pod.delete",
             label: "Restart Pod",
@@ -564,6 +624,12 @@ export function evaluateRules(
         {
           metric,
           deepLink: `${links.headlamp}/c/main/pods/${pod.namespace}/${pod.name}`,
+          logQuery: {
+            type: "pod",
+            namespace: pod.namespace,
+            pod: lokiPodName,
+            minutes: 30,
+          },
           actionHint: {
             type: "k8s.pod.delete",
             label: "Restart Pod",
@@ -619,12 +685,23 @@ export function evaluateRules(
         `volsync/${ref}`,
         `VolSync sidecar unhealthy on ${pod.name}`,
         `backupvolumes sidecar status: ${pod.volsyncStatus}`,
-        { metric: pod.volsyncStatus }
+        {
+          metric: pod.volsyncStatus,
+          deepLink: `${links.headlamp}/c/main/pods/${pod.namespace}/${pod.name}`,
+          logQuery: {
+            type: "pod",
+            namespace: pod.namespace,
+            pod: lokiPodName,
+            container: "backupvolumes",
+            minutes: 60,
+          },
+        }
       );
     }
   }
 
   for (const wl of state.workloads) {
+    const workloadUrl = `${links.headlamp}/c/main/${wl.kind.toLowerCase()}s/${wl.namespace}/${wl.name}`;
     if (wl.desired > 0 && wl.ready === 0) {
       addIssue(
         `workload:down:${wl.kind}:${wl.namespace}/${wl.name}`,
@@ -635,7 +712,7 @@ export function evaluateRules(
         `No ready pods in namespace ${wl.namespace}`,
         {
           metric: `0/${wl.desired}`,
-          deepLink: links.headlamp,
+          deepLink: workloadUrl,
           actionHint: {
             type: "k8s.workload.restart",
             label: "Rollout Restart",
@@ -651,7 +728,7 @@ export function evaluateRules(
         `${wl.kind.toLowerCase()}/${wl.namespace}/${wl.name}`,
         `${wl.kind} ${wl.name} degraded (${wl.ready}/${wl.desired})`,
         `Only ${wl.ready} of ${wl.desired} replicas ready in ${wl.namespace}`,
-        { metric: `${wl.ready}/${wl.desired}`, deepLink: links.headlamp }
+        { metric: `${wl.ready}/${wl.desired}`, deepLink: workloadUrl }
       );
     }
   }
@@ -660,6 +737,7 @@ export function evaluateRules(
   for (const cj of state.cronJobs) {
     if (cj.suspend) continue;
     const isBackup = cj.name.includes("backup");
+    const cronJobUrl = `${links.headlamp}/c/main/cronjobs/${cj.namespace}/${cj.name}`;
     if (cj.lastRunStatus === "failed") {
       addIssue(
         `cronjob:failed:${cj.namespace}/${cj.name}`,
@@ -670,7 +748,7 @@ export function evaluateRules(
         `Latest scheduled execution failed in ${cj.namespace}`,
         {
           metric: "Failed",
-          deepLink: links.headlamp,
+          deepLink: cronJobUrl,
           actionHint: {
             type: "k8s.cronjob.trigger",
             label: "Trigger Now",
@@ -693,7 +771,7 @@ export function evaluateRules(
           `Last succeeded ${Math.round(ageHours)}h ago (expected <= ${maxAgeHours}h, schedule ${cj.schedule})`,
           {
             metric: `${Math.round(ageHours)}h ago`,
-            deepLink: links.headlamp,
+            deepLink: cronJobUrl,
             actionHint: {
               type: "k8s.cronjob.trigger",
               label: "Trigger Now",
@@ -706,6 +784,7 @@ export function evaluateRules(
   }
 
   for (const pvc of state.pvcs || []) {
+    const pvcUrl = `${links.headlamp}/c/main/persistentvolumeclaims/${pvc.namespace}/${pvc.name}`;
     if (pvc.phase === "Lost") {
       addIssue(
         `pvc:status:${pvc.namespace}/${pvc.name}`,
@@ -714,7 +793,7 @@ export function evaluateRules(
         `pvc/${pvc.namespace}/${pvc.name}`,
         `PVC ${pvc.name} is Lost`,
         `PersistentVolumeClaim in ${pvc.namespace} is in Lost phase`,
-        { metric: "Lost", deepLink: links.longhorn }
+        { metric: "Lost", deepLink: pvcUrl }
       );
     } else if (pvc.phase === "Pending" && pvc.createdAt) {
       const ageSec = (nowMs - Date.parse(pvc.createdAt)) / 1000;
@@ -726,7 +805,7 @@ export function evaluateRules(
           `pvc/${pvc.namespace}/${pvc.name}`,
           `PVC ${pvc.name} stuck Pending`,
           `PVC in ${pvc.namespace} pending for ${Math.round(ageSec / 60)}m`,
-          { metric: "Pending", deepLink: links.longhorn }
+          { metric: "Pending", deepLink: pvcUrl }
         );
       }
     }
@@ -765,6 +844,12 @@ export function evaluateRules(
     const id = `k8s:event:${ev.namespace}/${ev.involvedName}:${ev.reason}`;
     if (seenEventIds.has(id)) continue;
     seenEventIds.add(id);
+    const eventUrl =
+      ev.involvedKind === "Pod"
+        ? `${links.headlamp}/c/main/pods/${ev.namespace}/${ev.involvedName}`
+        : ev.involvedKind === "Node"
+          ? `${links.headlamp}/c/main/nodes/${ev.involvedName}`
+          : `${links.headlamp}/c/main/events`;
     addIssue(
       id,
       "warning",
@@ -772,7 +857,7 @@ export function evaluateRules(
       `${ev.namespace}/${ev.involvedName}`,
       `K8s ${ev.reason}: ${ev.involvedName}`,
       `${ev.message.slice(0, 160)} (${ev.count}x)`,
-      { metric: `${ev.count}x`, deepLink: links.headlamp }
+      { metric: `${ev.count}x`, deepLink: eventUrl }
     );
   }
 
@@ -823,6 +908,7 @@ export function evaluateRules(
   }
 
   for (const cert of state.certs) {
+    const certUrl = `${links.headlamp}/c/main/namespaces/${cert.namespace}`;
     if (!cert.ready) {
       addIssue(
         `cert:notready:${cert.namespace}/${cert.name}`,
@@ -831,7 +917,7 @@ export function evaluateRules(
         `cert/${cert.namespace}/${cert.name}`,
         `TLS certificate ${cert.name} not ready`,
         `Domains: ${cert.dnsNames.join(", ")}`,
-        { metric: "NotReady", deepLink: links.headlamp }
+        { metric: "NotReady", deepLink: certUrl }
       );
     } else if (cert.daysRemaining !== null && cert.daysRemaining < t.certWarnDays) {
       const crit = cert.daysRemaining < t.certCritDays;
@@ -842,13 +928,14 @@ export function evaluateRules(
         `cert/${cert.namespace}/${cert.name}`,
         `TLS cert ${cert.name} expires in ${cert.daysRemaining}d`,
         `Renewal should be triggered via cert-manager`,
-        { metric: `${cert.daysRemaining}d left` }
+        { metric: `${cert.daysRemaining}d left`, deepLink: certUrl }
       );
     }
   }
 
   // 6. Longhorn, ZFS, UPS & Scrutiny Storage
   for (const vol of state.longhornVolumes) {
+    const volUrl = `${links.longhorn}/#/volume/${encodeURIComponent(vol.name)}`;
     const rob = vol.robustness.toLowerCase();
     if (rob === "faulted") {
       addIssue(
@@ -860,7 +947,7 @@ export function evaluateRules(
         `All replicas unavailable (${vol.replicasHealthy}/${vol.replicasTotal})`,
         {
           metric: "faulted",
-          deepLink: links.longhorn,
+          deepLink: volUrl,
           actionHint: {
             type: "longhorn.volume.salvage",
             label: "Salvage Volume",
@@ -879,7 +966,7 @@ export function evaluateRules(
         `Healthy replicas: ${vol.replicasHealthy}/${vol.replicasTotal}`,
         {
           metric: `${vol.replicasHealthy}/${vol.replicasTotal}`,
-          deepLink: links.longhorn,
+          deepLink: volUrl,
           actionHint: {
             type: "longhorn.volume.rebuild",
             label: "Rebuild Replicas",
@@ -910,7 +997,7 @@ export function evaluateRules(
           hasFs
             ? `Filesystem at ${fullPct.toFixed(0)}% used`
             : `Actual footprint at ${fullPct.toFixed(0)}% of provisioned size`,
-          { metric: `${fullPct.toFixed(0)}%`, deepLink: links.longhorn }
+          { metric: `${fullPct.toFixed(0)}%`, deepLink: volUrl }
         );
       }
     }
@@ -918,6 +1005,7 @@ export function evaluateRules(
 
   for (const disk of state.longhornNodeDisks || []) {
     const diskId = `longhorn:disk:${disk.node}:${disk.diskName}`;
+    const longhornNodeUrl = `${links.longhorn}/#/node`;
     if (!disk.ready) {
       addIssue(
         diskId,
@@ -926,7 +1014,7 @@ export function evaluateRules(
         `longhorn/${disk.node}`,
         `Longhorn disk unready on ${disk.node}`,
         `${disk.diskPath || disk.diskName} is reporting Ready=False`,
-        { metric: "NotReady", deepLink: links.longhorn }
+        { metric: "NotReady", deepLink: longhornNodeUrl }
       );
     } else if (!disk.schedulable) {
       addIssue(
@@ -936,7 +1024,7 @@ export function evaluateRules(
         `longhorn/${disk.node}`,
         `Longhorn disk unschedulable on ${disk.node}`,
         `${disk.diskPath || disk.diskName} (${disk.availablePct.toFixed(1)}% free) cannot schedule new replicas`,
-        { metric: `${disk.availablePct.toFixed(0)}% free`, deepLink: links.longhorn }
+        { metric: `${disk.availablePct.toFixed(0)}% free`, deepLink: longhornNodeUrl }
       );
     } else if (disk.availablePct <= t.longhornNodeDiskMinAvailWarnPct) {
       const crit = disk.availablePct <= t.longhornNodeDiskMinAvailCritPct;
@@ -947,12 +1035,13 @@ export function evaluateRules(
         `longhorn/${disk.node}`,
         `Longhorn disk headroom low on ${disk.node}`,
         `${disk.diskPath || disk.diskName} has only ${disk.availablePct.toFixed(1)}% available`,
-        { metric: `${disk.availablePct.toFixed(1)}% free`, deepLink: links.longhorn }
+        { metric: `${disk.availablePct.toFixed(1)}% free`, deepLink: longhornNodeUrl }
       );
     }
   }
 
   for (const pool of state.zfsPools || []) {
+    const poolStatsUrl = buildSystemStatsUrl(links.grafana, pool.host);
     if (!pool.healthy) {
       addIssue(
         `storage:zfs:${pool.host}:${pool.pool}`,
@@ -961,7 +1050,7 @@ export function evaluateRules(
         `zfs/${pool.host}/${pool.pool}`,
         `ZFS pool ${pool.pool} is ${pool.state} on ${pool.host}`,
         `ZFS pool state on ${pool.host} requires immediate inspection`,
-        { metric: pool.state, deepLink: links.grafana }
+        { metric: pool.state, deepLink: poolStatsUrl }
       );
     }
     if (pool.errors > 0) {
@@ -972,7 +1061,7 @@ export function evaluateRules(
         `zfs/${pool.host}/${pool.pool}`,
         `ZFS errors on ${pool.host}:${pool.pool}`,
         `Reported ${pool.errors} transaction/ZIL errors`,
-        { metric: `${pool.errors} errs`, deepLink: links.grafana }
+        { metric: `${pool.errors} errs`, deepLink: poolStatsUrl }
       );
     }
   }
@@ -1038,6 +1127,7 @@ export function evaluateRules(
 
   for (const drive of state.scrutinyDrives) {
     if (drive.stale) continue;
+    const driveUrl = `${links.scrutiny}/web/device/${encodeURIComponent(drive.wwn)}`;
     if (drive.status === "failed") {
       addIssue(
         `scrutiny:failed:${drive.wwn}`,
@@ -1046,7 +1136,7 @@ export function evaluateRules(
         `disk/${drive.hostId}:${drive.deviceName}`,
         `S.M.A.R.T. FAILED: ${drive.hostId} ${drive.deviceName}`,
         `${drive.model} (${drive.serial}) reports SMART failure`,
-        { metric: "FAILED", deepLink: links.scrutiny }
+        { metric: "FAILED", deepLink: driveUrl }
       );
     } else if (drive.status === "warn") {
       addIssue(
@@ -1056,7 +1146,7 @@ export function evaluateRules(
         `disk/${drive.hostId}:${drive.deviceName}`,
         `S.M.A.R.T. warning: ${drive.hostId} ${drive.deviceName}`,
         `${drive.model} has SMART attribute warnings`,
-        { metric: "WARN", deepLink: links.scrutiny }
+        { metric: "WARN", deepLink: driveUrl }
       );
     }
     const isNvme =
@@ -1074,7 +1164,7 @@ export function evaluateRules(
         `disk/${drive.hostId}:${drive.deviceName}`,
         `Drive hot on ${drive.hostId} (${drive.deviceName})`,
         `Drive temperature ${drive.tempC}°C (${drive.model})`,
-        { metric: `${drive.tempC}°C`, deepLink: links.scrutiny }
+        { metric: `${drive.tempC}°C`, deepLink: driveUrl }
       );
     }
   }
@@ -1144,7 +1234,7 @@ export function evaluateRules(
       `${sample}${activeUnavailable.length > 4 ? ` (+${activeUnavailable.length - 4} more)` : ""}`,
       {
         metric: `${activeUnavailable.length} unavail`,
-        deepLink: links.homeassistant,
+        deepLink: `${links.homeassistant}/config/entities`,
         actionHint:
           activeUnavailable.length === 1
             ? {
@@ -1173,7 +1263,11 @@ export function evaluateRules(
       `ha/${latest.name}`,
       `${haErrors.length} HA system log error${haErrors.length === 1 ? "" : "s"}`,
       latest.message.slice(0, 180),
-      { metric: `${haErrors.length} errs`, deepLink: `${links.homeassistant}/config/logs` }
+      {
+        metric: `${haErrors.length} errs`,
+        deepLink: `${links.homeassistant}/config/logs`,
+        logQuery: { type: "ha" },
+      }
     );
   }
 
@@ -1186,7 +1280,10 @@ export function evaluateRules(
         `ha/${bat.entityId}`,
         `Low battery: ${bat.friendlyName}`,
         `${bat.entityId} battery at ${bat.levelPct}%`,
-        { metric: `${bat.levelPct}%`, deepLink: links.homeassistant }
+        {
+          metric: `${bat.levelPct}%`,
+          deepLink: `${links.homeassistant}/history?entity_id=${encodeURIComponent(bat.entityId)}`,
+        }
       );
     }
   }
@@ -1200,7 +1297,10 @@ export function evaluateRules(
         `ha/${stale.entityId}`,
         `Frozen HA sensor: ${stale.friendlyName}`,
         `${stale.entityId} unchanged at "${stale.state}" for ${stale.staleMinutes}m`,
-        { metric: `${stale.staleMinutes}m stale`, deepLink: links.homeassistant }
+        {
+          metric: `${stale.staleMinutes}m stale`,
+          deepLink: `${links.homeassistant}/history?entity_id=${encodeURIComponent(stale.entityId)}`,
+        }
       );
     }
   }
@@ -1220,7 +1320,7 @@ export function evaluateRules(
       "ha/energy",
       `Home battery SoC low (${ha.energy.batterySocPct}%)`,
       `Battery state of charge dropped to ${ha.energy.batterySocPct}%`,
-      { metric: `${ha.energy.batterySocPct}% SoC`, deepLink: links.homeassistant }
+      { metric: `${ha.energy.batterySocPct}% SoC`, deepLink: `${links.homeassistant}/energy` }
     );
   }
 
@@ -1241,7 +1341,7 @@ export function evaluateRules(
       `House consumption sustained at ${(ha.energy.houseW / 1000).toFixed(2)} kW`,
       {
         metric: `${(ha.energy.houseW / 1000).toFixed(1)} kW`,
-        deepLink: links.homeassistant,
+        deepLink: `${links.homeassistant}/energy`,
       }
     );
   }
@@ -1258,6 +1358,7 @@ export function evaluateRules(
       { metric: "Offline", deepLink: links.frigate }
     );
   } else {
+    const frigateSystemUrl = `${links.frigate}/system`;
     if (
       eco.frigate.hasCoralDetector === false &&
       (eco.frigate.detectorNames?.length ?? 0) > 0
@@ -1269,7 +1370,7 @@ export function evaluateRules(
         "frigate/coral",
         "Frigate Coral TPU detector missing",
         `Active detectors [${eco.frigate.detectorNames?.join(", ")}] do not include Coral TPU`,
-        { metric: "No Coral", deepLink: links.frigate }
+        { metric: "No Coral", deepLink: frigateSystemUrl }
       );
     }
 
@@ -1289,7 +1390,7 @@ export function evaluateRules(
         "frigate/coral",
         `Frigate Coral TPU temperature high`,
         `Coral PCI detector at ${eco.frigate.coralTempC.toFixed(1)}°C`,
-        { metric: `${eco.frigate.coralTempC.toFixed(1)}°C`, deepLink: links.frigate }
+        { metric: `${eco.frigate.coralTempC.toFixed(1)}°C`, deepLink: frigateSystemUrl }
       );
     }
 
@@ -1310,7 +1411,7 @@ export function evaluateRules(
         `Inference speed ${eco.frigate.coralInferenceMs.toFixed(1)} ms`,
         {
           metric: `${eco.frigate.coralInferenceMs.toFixed(1)} ms`,
-          deepLink: links.frigate,
+          deepLink: frigateSystemUrl,
         }
       );
     }
@@ -1328,7 +1429,7 @@ export function evaluateRules(
         "frigate/recordings",
         `Frigate recordings storage high`,
         `/media/frigate/recordings at ${eco.frigate.recordingsPct.toFixed(1)}% (${eco.frigate.recordingsFreeGiB ?? "?"} GiB free)`,
-        { metric: `${eco.frigate.recordingsPct.toFixed(0)}%`, deepLink: links.frigate }
+        { metric: `${eco.frigate.recordingsPct.toFixed(0)}%`, deepLink: frigateSystemUrl }
       );
     }
 
@@ -1345,11 +1446,12 @@ export function evaluateRules(
         "frigate/shm",
         `Frigate /dev/shm nearly full`,
         `Shared memory at ${eco.frigate.shmPct.toFixed(1)}% (${eco.frigate.shmFreeMiB ?? "?"} MiB free)`,
-        { metric: `${eco.frigate.shmPct.toFixed(0)}% shm`, deepLink: links.frigate }
+        { metric: `${eco.frigate.shmPct.toFixed(0)}% shm`, deepLink: frigateSystemUrl }
       );
     }
 
     for (const cam of eco.frigate.cameras) {
+      const camUrl = `${links.frigate}/#${encodeURIComponent(cam.name)}`;
       if (cam.offline || cam.fps <= 0) {
         addIssue(
           `eco:frigate:cam:${cam.name}`,
@@ -1358,7 +1460,7 @@ export function evaluateRules(
           `frigate/${cam.name}`,
           `Camera ${cam.name} at 0 FPS`,
           "Frigate camera stream offline or stalled",
-          { metric: "0 FPS", deepLink: links.frigate }
+          { metric: "0 FPS", deepLink: camUrl }
         );
       } else {
         const highSkip = (cam.skippedFps ?? 0) >= t.frigateSkippedFpsWarn;
@@ -1387,7 +1489,7 @@ export function evaluateRules(
                 : poorQuality
                   ? String(cam.connectionQuality)
                   : `${cam.stalls1h ?? 0}st/${cam.reconnects1h ?? 0}rc`,
-              deepLink: links.frigate,
+              deepLink: camUrl,
             }
           );
         }
@@ -1519,6 +1621,7 @@ export function evaluateRules(
 
   // 8. Network & Logs
   const traefik = state.network.traefik;
+  const traefikDashUrl = `${links.grafana.replace(/\/+$/, "")}/d/traefik/traefik`;
   if (
     traefik.online &&
     checkSustained("net:traefik:5xx", traefik.error5xxPct > t.traefik5xxWarnPct)
@@ -1530,7 +1633,7 @@ export function evaluateRules(
       "traefik",
       `Traefik 5xx error spike`,
       `5xx error rate at ${traefik.error5xxPct.toFixed(2)}% across ingress routes`,
-      { metric: `${traefik.error5xxPct.toFixed(2)}%`, deepLink: links.traefik }
+      { metric: `${traefik.error5xxPct.toFixed(2)}%`, deepLink: traefikDashUrl }
     );
   }
   const traefikTotalRequests =
@@ -1559,13 +1662,14 @@ export function evaluateRules(
       "traefik",
       `Traefik high p95 latency`,
       detail,
-      { metric: `${traefik.p95Ms.toFixed(0)} ms`, deepLink: links.traefik }
+      { metric: `${traefik.p95Ms.toFixed(0)} ms`, deepLink: traefikDashUrl }
     );
   }
 
   // Per-router Traefik 5xx / 4xx rules
   for (const r of traefik.routers) {
     const reqs = r.requests ?? 0;
+    const routerUrl = `${links.traefik}/dashboard/#/http/routers/${encodeURIComponent(r.router)}`;
     if (
       reqs >= t.traefikRouterMinRequests &&
       checkSustained(
@@ -1580,7 +1684,7 @@ export function evaluateRules(
         `traefik/${r.router}`,
         `Traefik 5xx errors on ${r.router}`,
         `${r.error5xxPct.toFixed(1)}% 5xx across ${reqs} requests in 5m`,
-        { metric: `${r.error5xxPct.toFixed(1)}% 5xx`, deepLink: links.traefik }
+        { metric: `${r.error5xxPct.toFixed(1)}% 5xx`, deepLink: routerUrl }
       );
     }
     if (
@@ -1597,7 +1701,7 @@ export function evaluateRules(
         `traefik/${r.router}`,
         `Traefik 4xx spike on ${r.router}`,
         `${(r.error4xxPct ?? 0).toFixed(1)}% 4xx across ${reqs} requests in 5m`,
-        { metric: `${(r.error4xxPct ?? 0).toFixed(0)}% 4xx`, deepLink: links.traefik }
+        { metric: `${(r.error4xxPct ?? 0).toFixed(0)}% 4xx`, deepLink: routerUrl }
       );
     }
   }
@@ -1605,6 +1709,32 @@ export function evaluateRules(
   // CoreDNS
   const coredns = state.network.coredns;
   if (coredns?.online) {
+    const coreDnsErrUrl = buildGrafanaExploreUrl(
+      links.grafana,
+      lokiUid,
+      `{job="podlogs", namespace="kube-system", pod="coredns"} ${POD_ERROR_FILTER}`,
+      "now-30m"
+    );
+    const coreDnsAllUrl = buildGrafanaExploreUrl(
+      links.grafana,
+      lokiUid,
+      '{job="podlogs", namespace="kube-system", pod="coredns"}',
+      "now-30m"
+    );
+    const coreDnsErrQuery: IssueLogQuery = {
+      type: "pod",
+      namespace: "kube-system",
+      pod: "coredns",
+      filter: "errors",
+      minutes: 30,
+    };
+    const coreDnsAllQuery: IssueLogQuery = {
+      type: "pod",
+      namespace: "kube-system",
+      pod: "coredns",
+      minutes: 30,
+    };
+
     if (coredns.panics15m > 0) {
       addIssue(
         "net:coredns:panics",
@@ -1613,7 +1743,11 @@ export function evaluateRules(
         "coredns",
         `CoreDNS panics detected (${coredns.panics15m})`,
         `CoreDNS recorded ${coredns.panics15m} panic(s) in the last 15m`,
-        { metric: `${coredns.panics15m} panics`, deepLink: links.grafana }
+        {
+          metric: `${coredns.panics15m} panics`,
+          deepLink: coreDnsErrUrl,
+          logQuery: coreDnsErrQuery,
+        }
       );
     }
     if (coredns.forwardBroken15m > 0 || coredns.healthFailures15m > 0) {
@@ -1626,7 +1760,8 @@ export function evaluateRules(
         `forwardBroken=${coredns.forwardBroken15m}, healthFailures=${coredns.healthFailures15m} in 15m`,
         {
           metric: `${coredns.forwardBroken15m + coredns.healthFailures15m} fails`,
-          deepLink: links.grafana,
+          deepLink: coreDnsErrUrl,
+          logQuery: coreDnsErrQuery,
         }
       );
     }
@@ -1643,7 +1778,11 @@ export function evaluateRules(
         "coredns",
         `CoreDNS SERVFAIL spike`,
         `${coredns.servfailCount5m} SERVFAIL responses (${coredns.servfailPct.toFixed(1)}%) in 5m`,
-        { metric: `${coredns.servfailPct.toFixed(1)}% SERVFAIL`, deepLink: links.grafana }
+        {
+          metric: `${coredns.servfailPct.toFixed(1)}% SERVFAIL`,
+          deepLink: coreDnsAllUrl,
+          logQuery: coreDnsAllQuery,
+        }
       );
     }
     if (
@@ -1656,7 +1795,11 @@ export function evaluateRules(
         "coredns",
         `CoreDNS high p95 latency`,
         `DNS lookup p95 at ${coredns.p95Ms.toFixed(0)} ms`,
-        { metric: `${coredns.p95Ms.toFixed(0)} ms`, deepLink: links.grafana }
+        {
+          metric: `${coredns.p95Ms.toFixed(0)} ms`,
+          deepLink: coreDnsAllUrl,
+          logQuery: coreDnsAllQuery,
+        }
       );
     }
   }
@@ -1799,59 +1942,118 @@ export function evaluateRules(
   }
 
   for (const podErr of state.loki.podErrors) {
-    const key = `loki:pod:${podErr.namespace || "default"}/${podErr.source}`;
+    const ns = podErr.namespace || "default";
+    const key = `loki:pod:${ns}/${podErr.source}`;
     if (checkSustained(key, podErr.count15m >= t.lokiPodErrorsWarn15m, 0)) {
+      const containerClause = podErr.container
+        ? `, container="${escapeLogql(podErr.container)}"`
+        : "";
+      const expr = `{job="podlogs", namespace="${escapeLogql(ns)}", pod="${escapeLogql(podErr.source)}"${containerClause}} ${POD_ERROR_FILTER}`;
       addIssue(
         key,
         "warning",
         "system",
-        `loki/${podErr.namespace || "default"}/${podErr.source}`,
+        `loki/${ns}/${podErr.source}`,
         `Error log spike in ${podErr.source}`,
         `${podErr.count15m} error logs in 15m${podErr.sampleLine ? ` — ${podErr.sampleLine.slice(0, 110)}` : ""}`,
-        { metric: `${podErr.count15m} errs/15m`, deepLink: links.grafana }
+        {
+          metric: `${podErr.count15m} errs/15m`,
+          deepLink: buildGrafanaExploreUrl(links.grafana, lokiUid, expr, "now-30m"),
+          logQuery: {
+            type: "pod",
+            namespace: ns,
+            pod: podErr.source,
+            container: podErr.container,
+            filter: "errors",
+            minutes: 30,
+          },
+        }
       );
     }
   }
 
   for (const unitErr of state.loki.systemdErrors) {
-    const key = `loki:systemd:${unitErr.host || "node"}/${unitErr.source}`;
+    const host = unitErr.host || "node";
+    const key = `loki:systemd:${host}/${unitErr.source}`;
     if (checkSustained(key, unitErr.count15m >= t.lokiSystemdErrorsWarn15m, 0)) {
+      const expr = `{job="systemd-journal", host="${escapeLogql(host)}", unit="${escapeLogql(unitErr.source)}", level=~"emerg|alert|critical|error"}`;
       addIssue(
         key,
         "warning",
         "system",
-        `systemd/${unitErr.host || "node"}/${unitErr.source}`,
-        `Systemd errors in ${unitErr.source} (${unitErr.host || "host"})`,
+        `systemd/${host}/${unitErr.source}`,
+        `Systemd errors in ${unitErr.source} (${host})`,
         `${unitErr.count15m} error logs in 15m`,
-        { metric: `${unitErr.count15m} errs/15m`, deepLink: links.grafana }
+        {
+          metric: `${unitErr.count15m} errs/15m`,
+          deepLink: buildGrafanaExploreUrl(links.grafana, lokiUid, expr, "now-30m"),
+          logQuery: {
+            type: "systemd",
+            host,
+            unit: unitErr.source,
+            filter: "errors",
+            minutes: 30,
+          },
+        }
       );
     }
   }
 
   for (const be of state.loki.backupErrors || []) {
     if (be.count15m > 0) {
+      const ns = be.namespace || "default";
+      const container = be.container || "backupvolumes";
+      const isMariaDb = container === "ha-mariadb-backup";
+      const filter = isMariaDb ? "mariadb-backup" : "backup";
+      const filterExpr = isMariaDb
+        ? MARIADB_BACKUP_ERROR_FILTER
+        : BACKUP_ERROR_FILTER;
+      const expr = `{job="podlogs", namespace="${escapeLogql(ns)}", pod="${escapeLogql(be.source)}", container="${escapeLogql(container)}"} ${filterExpr}`;
       addIssue(
-        `loki:backup:${be.namespace || "default"}/${be.source}`,
+        `loki:backup:${ns}/${be.source}`,
         "warning",
         "backups",
-        `loki/${be.namespace || "default"}/${be.source}`,
+        `loki/${ns}/${be.source}`,
         `Backup log errors in ${be.source}`,
         `${be.count15m} error log(s) in 60m${be.sampleLine ? ` — ${be.sampleLine.slice(0, 110)}` : ""}`,
-        { metric: `${be.count15m} errs`, deepLink: links.grafana }
+        {
+          metric: `${be.count15m} errs`,
+          deepLink: buildGrafanaExploreUrl(links.grafana, lokiUid, expr, "now-1h"),
+          logQuery: {
+            type: "pod",
+            namespace: ns,
+            pod: be.source,
+            container,
+            filter,
+            minutes: 60,
+          },
+        }
       );
     }
   }
 
   for (const de of state.loki.ddnsErrors || []) {
     if (de.count15m > 0) {
+      const ns = de.namespace || "website";
+      const expr = `{job="podlogs", namespace="${escapeLogql(ns)}", pod="${escapeLogql(de.source)}"} ${DDNS_ERROR_FILTER}`;
       addIssue(
-        `loki:ddns:${de.namespace || "website"}/${de.source}`,
+        `loki:ddns:${ns}/${de.source}`,
         "warning",
         "network",
-        `loki/${de.namespace || "website"}/${de.source}`,
+        `loki/${ns}/${de.source}`,
         `Website DDNS log errors in ${de.source}`,
         `${de.count15m} error log(s) in 60m${de.sampleLine ? ` — ${de.sampleLine.slice(0, 110)}` : ""}`,
-        { metric: `${de.count15m} errs`, deepLink: links.grafana }
+        {
+          metric: `${de.count15m} errs`,
+          deepLink: buildGrafanaExploreUrl(links.grafana, lokiUid, expr, "now-1h"),
+          logQuery: {
+            type: "pod",
+            namespace: ns,
+            pod: de.source,
+            filter: "ddns",
+            minutes: 60,
+          },
+        }
       );
     }
   }

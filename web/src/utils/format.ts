@@ -4,6 +4,7 @@ import type {
   HaIgnoreRecord,
   HistoryResponse,
   IssueHistoryRecord,
+  IssueLogFilter,
   LogsResponse,
   Severity,
 } from "@cluster-dashboard/shared";
@@ -91,6 +92,8 @@ export async function fetchLogsApi(params: {
   container?: string;
   host?: string;
   unit?: string;
+  filter?: IssueLogFilter;
+  minutes?: number;
   limit?: number;
 }): Promise<LogsResponse> {
   const sp = new URLSearchParams();
@@ -100,6 +103,8 @@ export async function fetchLogsApi(params: {
   if (params.container) sp.set("container", params.container);
   if (params.host) sp.set("host", params.host);
   if (params.unit) sp.set("unit", params.unit);
+  if (params.filter) sp.set("filter", params.filter);
+  if (params.minutes) sp.set("minutes", String(params.minutes));
   if (params.limit) sp.set("limit", String(params.limit));
 
   const res = await fetch(`/api/logs?${sp.toString()}`);

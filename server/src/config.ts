@@ -275,6 +275,7 @@ const DEFAULT_CRONJOB_MAX_AGE_HOURS: Record<string, number> = {
 const DEFAULT_DEEP_LINKS: DeepLinks = {
   headlamp: "https://headlamp.example.com",
   grafana: "https://grafana.example.com",
+  grafanaLokiUid: "loki",
   argocd: "https://argocd.example.com",
   longhorn: "https://longhorn.example.com",
   scrutiny: "https://scrutiny.example.com",

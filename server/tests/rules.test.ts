@@ -20,6 +20,7 @@ import {
 } from "../src/collectors/k8s.js";
 import { isUnavailableHaState } from "../src/collectors/homeassistant.js";
 import {
+  buildGrafanaExploreUrl,
   compileIgnoreMatchers,
   evaluateRules,
   HysteresisTracker,
@@ -1316,5 +1317,162 @@ describe("evaluateRules", () => {
     expect(POD_ERROR_LOGQL).toContain('!= "caller=engine.go"');
     expect(POD_ERROR_LOGQL).toContain('!= "caller=roundtrip.go"');
     expect(POD_ERROR_LOGQL).not.toContain("|!=");
+  });
+
+  it("builds targeted source deep links and log queries for warnings and errors", () => {
+    const exploreUrl = buildGrafanaExploreUrl(
+      "https://grafana.example.com/",
+      "loki",
+      '{job="podlogs", pod="webdb"}',
+      "now-1h"
+    );
+    expect(exploreUrl.startsWith("https://grafana.example.com/explore?schemaVersion=1&panes=")).toBe(true);
+    const panesParam = JSON.parse(decodeURIComponent(exploreUrl.split("panes=")[1]));
+    expect(panesParam.a.datasource).toBe("loki");
+    expect(panesParam.a.queries[0].expr).toBe('{job="podlogs", pod="webdb"}');
+    expect(panesParam.a.range).toEqual({ from: "now-1h", to: "now" });
+
+    const cfg = loadConfig({});
+    const state = makeBaseState();
+    state.nodes[0].cpuPct = 95;
+    state.workloads.push({
+      kind: "Deployment",
+      namespace: "default",
+      name: "nginx",
+      desired: 1,
+      ready: 0,
+      available: 0,
+      updated: 1,
+      healthy: false,
+    });
+    state.cronJobs.push({
+      namespace: "default",
+      name: "backup-job",
+      schedule: "30 3 * * *",
+      suspend: false,
+      active: 0,
+      lastScheduleAt: null,
+      lastSuccessfulAt: null,
+      lastRunStatus: "failed",
+    });
+    state.longhornVolumes.push({
+      name: "pvc-1234",
+      namespace: "default",
+      pvcName: "lidarr-pvc",
+      pvcNamespace: "default",
+      state: "attached",
+      robustness: "healthy",
+      sizeBytes: 1000,
+      actualSizeBytes: 900,
+      fsUsedBytes: 900,
+      fsCapacityBytes: 1000,
+      replicasHealthy: 3,
+      replicasTotal: 3,
+    });
+    state.scrutinyDrives.push({
+      wwn: "0x5000000000000001",
+      hostId: "remote1",
+      deviceName: "sdb",
+      model: "CT480BX500SSD1",
+      serial: "2105",
+      protocol: "ATA",
+      capacityBytes: 480,
+      tempC: 35,
+      status: "failed",
+      smartStatus: "failed",
+      powerOnHours: 100,
+      updatedAt: null,
+    });
+    state.homeAssistant.lowBatteries.push({
+      entityId: "sensor.front_gate_battery",
+      friendlyName: "Front Gate Battery",
+      levelPct: 5,
+    });
+    state.haEcosystem.frigate.cameras[0].offline = true;
+    state.haEcosystem.frigate.cameras[0].fps = 0;
+    state.loki.backupErrors = [
+      {
+        kind: "pod",
+        namespace: "default",
+        source: "webdb",
+        container: "backupvolumes",
+        count15m: 1,
+        sampleLine: "appdb/app_error_log.ibd",
+      },
+    ];
+    state.loki.podErrors = [
+      {
+        kind: "pod",
+        namespace: "default",
+        source: "jellyfin",
+        count15m: 50,
+        sampleLine: "Error in Probe Provider",
+      },
+    ];
+    state.loki.systemdErrors = [
+      {
+        kind: "systemd",
+        host: "node3",
+        source: "k3s.service",
+        count15m: 40,
+      },
+    ];
+
+    evaluateRules(state, cfg, db, hysteresis, 1_000);
+    const res = evaluateRules(state, cfg, db, hysteresis, 100_000);
+    const byId = (id: string) => res.activeIssues.find((i) => i.id === id);
+
+    const backupIssue = byId("loki:backup:default/webdb");
+    expect(backupIssue?.deepLink).toContain("/explore?schemaVersion=1&panes=");
+    const backupPanes = JSON.parse(
+      decodeURIComponent(backupIssue!.deepLink!.split("panes=")[1])
+    );
+    expect(backupPanes.a.queries[0].expr).toContain(
+      '{job="podlogs", namespace="default", pod="webdb", container="backupvolumes"}'
+    );
+    expect(backupIssue?.logQuery).toEqual({
+      type: "pod",
+      namespace: "default",
+      pod: "webdb",
+      container: "backupvolumes",
+      filter: "backup",
+      minutes: 60,
+    });
+
+    const podLokiIssue = byId("loki:pod:default/jellyfin");
+    expect(podLokiIssue?.deepLink).toContain("/explore?schemaVersion=1&panes=");
+    expect(podLokiIssue?.logQuery?.filter).toBe("errors");
+
+    const sysLokiIssue = byId("loki:systemd:node3/k3s.service");
+    expect(sysLokiIssue?.deepLink).toContain("/explore?schemaVersion=1&panes=");
+    expect(sysLokiIssue?.logQuery).toEqual({
+      type: "systemd",
+      host: "node3",
+      unit: "k3s.service",
+      filter: "errors",
+      minutes: 30,
+    });
+
+    expect(byId("node:cpu:node1")?.deepLink).toBe(
+      "https://grafana.example.com/d/system-stats/system-stats?var-server=node1"
+    );
+    expect(byId("workload:down:Deployment:default/nginx")?.deepLink).toBe(
+      "https://headlamp.example.com/c/main/deployments/default/nginx"
+    );
+    expect(byId("cronjob:failed:default/backup-job")?.deepLink).toBe(
+      "https://headlamp.example.com/c/main/cronjobs/default/backup-job"
+    );
+    expect(byId("longhorn:full:pvc-1234")?.deepLink).toBe(
+      "https://longhorn.example.com/#/volume/pvc-1234"
+    );
+    expect(byId("scrutiny:failed:0x5000000000000001")?.deepLink).toBe(
+      "https://scrutiny.example.com/web/device/0x5000000000000001"
+    );
+    expect(byId("ha:battery:sensor.front_gate_battery")?.deepLink).toBe(
+      "https://ha.example.com/history?entity_id=sensor.front_gate_battery"
+    );
+    expect(byId("eco:frigate:cam:front")?.deepLink).toBe(
+      "https://frigate.example.com/#front"
+    );
   });
 });
