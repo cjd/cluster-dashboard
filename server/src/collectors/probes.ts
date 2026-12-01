@@ -275,27 +275,6 @@ export class ProbesCollector {
         run: () => probeHttp("http://traefik-sso.default.svc:4181/", (s) => s < 500),
       },
       {
-        id: "ghcr-proxy-docker",
-        name: "Registry Docker",
-        target: "http://10.0.0.10:5000/v2/",
-        kind: "http",
-        run: () => probeHttp("http://10.0.0.10:5000/v2/", (s) => s === 200),
-      },
-      {
-        id: "ghcr-proxy-ghcr",
-        name: "Registry GHCR",
-        target: "http://10.0.0.10:5001/v2/",
-        kind: "http",
-        run: () => probeHttp("http://10.0.0.10:5001/v2/", (s) => s === 200),
-      },
-      {
-        id: "ghcr-proxy-lscr",
-        name: "Registry LSCR",
-        target: "http://10.0.0.10:5002/v2/",
-        kind: "http",
-        run: () => probeHttp("http://10.0.0.10:5002/v2/", (s) => s === 200),
-      },
-      {
         id: "nas-ssh",
         name: "VolSync NAS SSH",
         target: "nas.default.svc:12000",
@@ -325,6 +304,35 @@ export class ProbesCollector {
       },
     ];
 
+    const proxyHost = cfg.probes.registryProxyHost
+      .replace(/^https?:\/\//, "")
+      .replace(/\/+$/, "");
+    if (proxyHost) {
+      specs.push(
+        {
+          id: "ghcr-proxy-docker",
+          name: "Registry Docker",
+          target: `http://${proxyHost}:5000/v2/`,
+          kind: "http",
+          run: () => probeHttp(`http://${proxyHost}:5000/v2/`, (s) => s === 200),
+        },
+        {
+          id: "ghcr-proxy-ghcr",
+          name: "Registry GHCR",
+          target: `http://${proxyHost}:5001/v2/`,
+          kind: "http",
+          run: () => probeHttp(`http://${proxyHost}:5001/v2/`, (s) => s === 200),
+        },
+        {
+          id: "ghcr-proxy-lscr",
+          name: "Registry LSCR",
+          target: `http://${proxyHost}:5002/v2/`,
+          kind: "http",
+          run: () => probeHttp(`http://${proxyHost}:5002/v2/`, (s) => s === 200),
+        }
+      );
+    }
+
     const results = await Promise.all(
       specs.map(async (spec) => {
         const res = await spec.run();
@@ -344,7 +352,7 @@ export class ProbesCollector {
   }
 
   private async pollNutUps(cfg: AppConfig): Promise<UpsSummary[] | null> {
-    if (!cfg.nut.enabled) return null;
+    if (!cfg.nut.enabled || !cfg.nut.host) return null;
     try {
       const listOut = await sendTcpCommand(
         cfg.nut.host,

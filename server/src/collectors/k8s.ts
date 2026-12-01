@@ -14,6 +14,7 @@ import type {
   PvcSummary,
   WorkloadSummary,
 } from "@cluster-dashboard/shared";
+import type { AppConfig } from "../config.js";
 import type { DashboardStore } from "../store.js";
 
 export function parseCpuToMillicores(raw: string | undefined): number {
@@ -158,6 +159,7 @@ export class KubernetesCollector {
   readonly customApi: k8s.CustomObjectsApi;
   readonly metricsApi: k8s.Metrics;
   private readonly store: DashboardStore;
+  private readonly getConfig?: () => AppConfig;
   private readonly watchControllers: AbortController[] = [];
   private readonly restartHistory = new Map<
     string,
@@ -167,8 +169,9 @@ export class KubernetesCollector {
   private debounceTimer: NodeJS.Timeout | null = null;
   private stopped = false;
 
-  constructor(store: DashboardStore) {
+  constructor(store: DashboardStore, getConfig?: () => AppConfig) {
     this.store = store;
+    this.getConfig = getConfig;
     this.kc = new k8s.KubeConfig();
     this.kc.loadFromDefault();
     this.coreApi = this.kc.makeApiClient(k8s.CoreV1Api);
@@ -366,8 +369,12 @@ export class KubernetesCollector {
 
         // Check Kyverno-injected VolSync sidecar in initContainerStatuses
         let volsyncStatus: PodSummary["volsyncStatus"];
+        const volsyncAnnotation =
+          this.getConfig?.().volsyncAnnotation ||
+          process.env.VOLSYNC_ANNOTATION ||
+          "volsync.io/sync";
         const hasVolsyncAnnotation =
-          pod.metadata?.annotations?.["volsync.io/sync"] === "true";
+          pod.metadata?.annotations?.[volsyncAnnotation] === "true";
         const volsyncInit = (pod.status?.initContainerStatuses || []).find(
           (ic) => ic.name === "backupvolumes"
         );

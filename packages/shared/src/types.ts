@@ -588,6 +588,8 @@ export interface DeepLinks {
   headlamp: string;
   grafana: string;
   grafanaLokiUid?: string;
+  grafanaSystemStatsPath?: string;
+  grafanaTraefikPath?: string;
   argocd: string;
   longhorn: string;
   scrutiny: string;

@@ -42,9 +42,14 @@ function normalizeLokiPodLabel(podName: string): string {
     .replace(/-\d+$/, "");
 }
 
-function buildSystemStatsUrl(grafanaBaseUrl: string, host: string): string {
+function buildSystemStatsUrl(
+  grafanaBaseUrl: string,
+  host: string,
+  systemStatsPath = "/d/system-stats/system-stats"
+): string {
   const base = grafanaBaseUrl.replace(/\/+$/, "");
-  return `${base}/d/system-stats/system-stats?var-server=${encodeURIComponent(host)}`;
+  const dashPath = systemStatsPath.startsWith("/") ? systemStatsPath : `/${systemStatsPath}`;
+  return `${base}${dashPath}?var-server=${encodeURIComponent(host)}`;
 }
 
 export function buildGrafanaExploreUrl(
@@ -361,7 +366,11 @@ export function evaluateRules(
       );
     }
 
-    const nodeStatsUrl = buildSystemStatsUrl(links.grafana, node.name);
+    const nodeStatsUrl = buildSystemStatsUrl(
+      links.grafana,
+      node.name,
+      links.grafanaSystemStatsPath
+    );
 
     if (checkSustained(`node:cpu:${node.name}`, node.cpuPct >= nt.nodeCpuWarnPct)) {
       const crit = node.cpuPct >= nt.nodeCpuCritPct;
@@ -1041,7 +1050,11 @@ export function evaluateRules(
   }
 
   for (const pool of state.zfsPools || []) {
-    const poolStatsUrl = buildSystemStatsUrl(links.grafana, pool.host);
+    const poolStatsUrl = buildSystemStatsUrl(
+      links.grafana,
+      pool.host,
+      links.grafanaSystemStatsPath
+    );
     if (!pool.healthy) {
       addIssue(
         `storage:zfs:${pool.host}:${pool.pool}`,
@@ -1621,7 +1634,8 @@ export function evaluateRules(
 
   // 8. Network & Logs
   const traefik = state.network.traefik;
-  const traefikDashUrl = `${links.grafana.replace(/\/+$/, "")}/d/traefik/traefik`;
+  const traefikPath = (links.grafanaTraefikPath || "/d/traefik/traefik").replace(/^\/?/, "/");
+  const traefikDashUrl = `${links.grafana.replace(/\/+$/, "")}${traefikPath}`;
   if (
     traefik.online &&
     checkSustained("net:traefik:5xx", traefik.error5xxPct > t.traefik5xxWarnPct)

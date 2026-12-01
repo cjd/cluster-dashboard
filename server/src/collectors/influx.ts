@@ -680,7 +680,7 @@ from(bucket: "${telegrafBucket}")
     const poolMap = new Map<string, { host: string; pool: string; state: string; healthy: boolean }>();
 
     for (const r of rows) {
-      const host = r.host || "node1";
+      const host = r.host || "storage";
       if (r._measurement === "zfs") {
         const val = Number(r._value);
         if (!Number.isFinite(val)) continue;

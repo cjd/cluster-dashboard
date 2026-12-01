@@ -171,6 +171,10 @@ export interface AppConfig {
     apiToken: string;
   };
   ntfy: NtfyConfig;
+  probes: {
+    registryProxyHost: string;
+  };
+  volsyncAnnotation: string;
   thresholds: ThresholdConfig;
   nodeOverrides: Record<string, NodeThresholdOverrides>;
   cronJobMaxAgeHours: Record<string, number>;
@@ -188,6 +192,10 @@ interface RawYamlConfig {
   esphomeIgnoreDevices?: string[];
   deepLinks?: Partial<DeepLinks>;
   ntfy?: Partial<NtfyConfig>;
+  probes?: {
+    registryProxyHost?: string;
+  };
+  volsyncAnnotation?: string;
 }
 
 const DEFAULT_THRESHOLDS: ThresholdConfig = {
@@ -276,6 +284,8 @@ const DEFAULT_DEEP_LINKS: DeepLinks = {
   headlamp: "https://headlamp.example.com",
   grafana: "https://grafana.example.com",
   grafanaLokiUid: "loki",
+  grafanaSystemStatsPath: "/d/system-stats/system-stats",
+  grafanaTraefikPath: "/d/traefik/traefik",
   argocd: "https://argocd.example.com",
   longhorn: "https://longhorn.example.com",
   scrutiny: "https://scrutiny.example.com",
@@ -335,6 +345,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     : undefined;
 
   const haUrl = (env.HA_URL || "http://homeassist.default:80").replace(/\/$/, "");
+  const nutHost = (env.NUT_HOST || "").trim();
 
   return {
     port: parseNumber(env.PORT, 8080),
@@ -399,8 +410,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
       bouncerKey: env.CROWDSEC_BOUNCER_KEY || "",
     },
     nut: {
-      enabled: env.NUT_ENABLED !== "false",
-      host: env.NUT_HOST || "10.0.0.10",
+      enabled: env.NUT_ENABLED !== "false" && Boolean(nutHost),
+      host: nutHost,
       port: parseNumber(env.NUT_PORT, 3493),
     },
     netalertx: {
@@ -428,6 +439,18 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
         fileCfg.ntfy?.cooldownSeconds ?? 900
       ),
     },
+    probes: {
+      registryProxyHost: (
+        env.REGISTRY_PROXY_HOST ||
+        fileCfg.probes?.registryProxyHost ||
+        ""
+      ).trim(),
+    },
+    volsyncAnnotation: (
+      env.VOLSYNC_ANNOTATION ||
+      fileCfg.volsyncAnnotation ||
+      "volsync.io/sync"
+    ).trim(),
     thresholds: {
       ...DEFAULT_THRESHOLDS,
       ...(fileCfg.thresholds || {}),

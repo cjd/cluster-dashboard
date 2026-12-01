@@ -1475,4 +1475,45 @@ describe("evaluateRules", () => {
       "https://frigate.example.com/#front"
     );
   });
+
+  it("uses neutral defaults unless homelab overrides are configured", () => {
+    const defaults = loadConfig({});
+    expect(defaults.probes.registryProxyHost).toBe("");
+    expect(defaults.nut.enabled).toBe(false);
+    expect(defaults.volsyncAnnotation).toBe("volsync.io/sync");
+    expect(defaults.deepLinks.grafanaLokiUid).toBe("loki");
+
+    const custom = loadConfig({
+      NUT_HOST: "10.0.0.10",
+      REGISTRY_PROXY_HOST: "10.0.0.10",
+      VOLSYNC_ANNOTATION: "volsync.custom.io/sync",
+    });
+    expect(custom.nut.enabled).toBe(true);
+    expect(custom.nut.host).toBe("10.0.0.10");
+    expect(custom.probes.registryProxyHost).toBe("10.0.0.10");
+    expect(custom.volsyncAnnotation).toBe("volsync.custom.io/sync");
+
+    custom.deepLinks.grafanaSystemStatsPath = "/d/custom-stats/host-overview";
+    custom.deepLinks.grafanaTraefikPath = "/d/custom-traefik/ingress";
+    const state = makeBaseState();
+    state.nodes[0].cpuPct = 95;
+    state.zfsPools = [
+      { host: "node1", pool: "tank", state: "DEGRADED", healthy: false, arcHitPct: 90, arcSizeBytes: 1000, errors: 0 },
+    ];
+    state.network.traefik.error5xxPct = 5.0;
+
+    evaluateRules(state, custom, db, hysteresis, 1_000);
+    const res = evaluateRules(state, custom, db, hysteresis, 100_000);
+    const byId = (id: string) => res.activeIssues.find((i) => i.id === id);
+
+    expect(byId("node:cpu:node1")?.deepLink).toBe(
+      "https://grafana.example.com/d/custom-stats/host-overview?var-server=node1"
+    );
+    expect(byId("storage:zfs:node1:tank")?.deepLink).toBe(
+      "https://grafana.example.com/d/custom-stats/host-overview?var-server=node1"
+    );
+    expect(byId("net:traefik:5xx")?.deepLink).toBe(
+      "https://grafana.example.com/d/custom-traefik/ingress"
+    );
+  });
 });

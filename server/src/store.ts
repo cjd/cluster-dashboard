@@ -315,7 +315,7 @@ export class DashboardStore extends EventEmitter {
         name: cj.name,
         kind: "cronjob",
         namespace: cj.namespace,
-        target: cj.name === "backup-job" ? "node1 /backups" : cj.name,
+        target: cj.name,
         status:
           cj.lastRunStatus === "failed"
             ? "failed"

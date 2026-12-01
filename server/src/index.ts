@@ -65,7 +65,7 @@ export async function createApp(opts?: {
       mockSim = new MockClusterSimulator(store);
       mockSim.start();
     } else {
-      k8sCollector = new KubernetesCollector(store);
+      k8sCollector = new KubernetesCollector(store, getConfig);
       influxCollector = new InfluxCollector(store, getConfig);
       lokiCollector = new LokiCollector(store, getConfig);
       haCollector = new HomeAssistantCollector(store, getConfig);
